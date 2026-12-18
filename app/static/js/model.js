@@ -32,6 +32,14 @@
         return '/api/models/' + encodeURIComponent(modelDir) + '/file/' + relPath;
     }
 
+    /** 缩略图 URL（离线模式回退原图相对路径） */
+    function thumbUrl(modelDir, relPath, width) {
+        if (window.__OFFLINE_META__) {
+            return './' + relPath;
+        }
+        return '/api/thumb/' + encodeURIComponent(modelDir) + '/' + relPath + '?w=' + (width || 640);
+    }
+
     /** HTML 转义 */
     function esc(str) {
         if (!str) return '';
@@ -568,7 +576,7 @@
         var el = document.getElementById('authorSection');
         var html = '';
         if (author.avatar) {
-            html += '<img class="avatar" src="' + fileUrl(MODEL_DIR, author.avatar) + '" alt="avatar">';
+            html += '<img class="avatar" loading="lazy" decoding="async" src="' + thumbUrl(MODEL_DIR, author.avatar, 96) + '" alt="avatar">';
         }
         html += '作者：';
         if (author.url) {
@@ -803,7 +811,7 @@
                 return '<div class="plate-row">' +
                     '<div class="plate-row-img">' +
                     '<div class="p-index">盘 ' + (p.index || '') + '</div>' +
-                    (imgSrc ? '<img src="' + imgSrc + '" alt="plate ' + p.index + '">' : '') +
+                    (imgSrc ? '<img loading="lazy" decoding="async" width="60" height="60" src="' + thumbUrl(MODEL_DIR, 'images/' + localTh, 160) + '" alt="plate ' + p.index + '">' : '') +
                     '</div>' +
                     '<div class="plate-row-info">' +
                     '<div class="plate-row-stats">' +
@@ -822,7 +830,7 @@
             var imgs = pictures.map(function (pic) {
                 var rel = stripPrefix(toName(pic.relPath || ''), baseName);
                 if (!rel) return '';
-                return '<img class="inst-thumb zoomable" src="' + fileUrl(MODEL_DIR, 'images/' + rel) + '" alt="pic ' + (pic.index || '') + '" style="width:80px;height:80px;object-fit:cover;border-radius:4px;cursor:zoom-in;">';
+                return '<img class="inst-thumb zoomable" loading="lazy" decoding="async" width="80" height="80" src="' + thumbUrl(MODEL_DIR, 'images/' + rel, 240) + '" data-full="' + fileUrl(MODEL_DIR, 'images/' + rel) + '" alt="pic ' + (pic.index || '') + '" style="width:80px;height:80px;object-fit:cover;border-radius:4px;cursor:zoom-in;">';
             }).filter(Boolean);
             if (imgs.length) picsHtml = '<div class="thumbs" style="padding:0;background:transparent;">' + imgs.join('') + '</div>';
         }
@@ -872,12 +880,13 @@
         var el = document.getElementById('carouselSection');
         if (!designImgs.length) { el.innerHTML = ''; return; }
 
-        var imgTags = designImgs.map(function (fn) {
-            return '<img src="' + fileUrl(MODEL_DIR, 'images/' + fn) + '" alt="design image">';
+        var imgTags = designImgs.map(function (fn, i) {
+            var lazy = i === 0 ? 'fetchpriority="high"' : 'loading="lazy"';
+            return '<img ' + lazy + ' decoding="async" width="1280" height="960" src="' + thumbUrl(MODEL_DIR, 'images/' + fn, 1280) + '" data-full="' + fileUrl(MODEL_DIR, 'images/' + fn) + '" alt="design image">';
         }).join('\n');
 
         var thumbTags = designImgs.map(function (fn, i) {
-            return '<img data-idx="' + i + '" src="' + fileUrl(MODEL_DIR, 'images/' + fn) + '" alt="thumb ' + (i + 1) + '">';
+            return '<img data-idx="' + i + '" loading="lazy" decoding="async" width="60" height="60" src="' + thumbUrl(MODEL_DIR, 'images/' + fn, 160) + '" alt="thumb ' + (i + 1) + '">';
         }).join('\n');
 
         el.innerHTML =
@@ -941,7 +950,7 @@
             if (index < 0) index = currentImages.length - 1;
             if (index >= currentImages.length) index = 0;
             currentIndex = index;
-            overlayImg.src = currentImages[currentIndex].src;
+            overlayImg.src = currentImages[currentIndex].dataset.full || currentImages[currentIndex].src;
         }
 
         document.addEventListener('click', function (e) {
@@ -969,7 +978,7 @@
                 currentIndex = currentImages.length - 1;
             }
 
-            overlayImg.src = target.src;
+            overlayImg.src = target.dataset.full || target.src;
             overlay.classList.add('show');
         });
 
@@ -1187,7 +1196,10 @@
                 item.className = 'printed-item';
                 var img = document.createElement('img');
                 img.className = 'zoomable';
-                img.src = fileUrl(MODEL_DIR, 'printed/' + encodeURIComponent(name));
+                img.loading = 'lazy';
+                img.decoding = 'async';
+                img.dataset.full = fileUrl(MODEL_DIR, 'printed/' + encodeURIComponent(name));
+                img.src = thumbUrl(MODEL_DIR, 'printed/' + encodeURIComponent(name), 480);
                 img.alt = name;
                 var caption = document.createElement('div');
                 caption.className = 'printed-caption';

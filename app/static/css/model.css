@@ -186,6 +186,7 @@ body {
 
 .carousel img {
     width: 100%;
+    aspect-ratio: 4 / 3;
     max-height: 600px;
     object-fit: contain;
     flex-shrink: 0;

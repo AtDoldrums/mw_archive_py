@@ -28,6 +28,7 @@ wheels/
 *.egg
 tests/*
 !tests/test_favorites_sync.py
+!tests/test_performance.py
 
 # Virtual environments
 .venv

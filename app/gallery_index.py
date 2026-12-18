@@ -249,3 +249,31 @@ def remove_gallery_index_entries(root: str | Path, model_dirs: List[str], index_
     _write_payload(path, payload)
     return {"removed": removed_count, "items": remained}
 
+
+
+def slim_gallery_entry(item: dict) -> dict:
+    """画廊卡片只需要这些字段；summary 全文等大字段不下发（852 个模型时差距明显）。"""
+    raw = item if isinstance(item, dict) else {}
+    author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+    stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
+    return {
+        "baseName": raw.get("baseName"),
+        "title": raw.get("title"),
+        "id": raw.get("id"),
+        "cover": raw.get("cover"),
+        "dir": raw.get("dir"),
+        "source": raw.get("source"),
+        "tags": raw.get("tags") if isinstance(raw.get("tags"), list) else [],
+        "author": {"name": author.get("name"), "avatarRelPath": author.get("avatarRelPath")},
+        "stats": {k: stats.get(k) for k in ("likes", "favorites", "prints", "downloads") if stats.get(k)},
+        "publishedAt": raw.get("publishedAt"),
+        "collectedAt": raw.get("collectedAt"),
+    }
+
+
+def paginate_gallery(items: list, limit: int = 0, offset: int = 0):
+    """limit>0 时返回分页信封，否则返回原列表（兼容旧前端数组预期）。"""
+    if limit and int(limit) > 0:
+        start = max(int(offset or 0), 0)
+        return {"items": items[start:start + int(limit)], "total": len(items), "offset": start, "limit": int(limit)}
+    return items

@@ -13,6 +13,9 @@ from favorites_sync import (
     FavoritesSyncService,
     extract_favorite_ids,
     fetch_favorite_ids,
+    is_in_archive_window,
+    next_archive_window_start,
+    normalize_favorites_sync_config,
     parse_collections,
     scan_local_archived_ids,
 )
@@ -438,29 +441,133 @@ class ServiceSyncTest(unittest.TestCase):
             self.assertEqual(state["items"]["1"]["status"], "pending")
             self.assertEqual(state["items"]["1"]["attempts"], 0)
 
-    def test_auth_error_pauses_and_notifies_once(self):
+    def test_single_missing_3mf_continues_and_success_clears_streak(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = _ServiceHarness(
-                tmp, ["1", "2"], archive_behavior={"1": "HTTP 403 cookie 失效"}
+                tmp, ["1", "2"], archive_behavior={"1": "missing"}
             )
             summary = harness.service.run_once(reason="manual")
+            self.assertEqual(summary["failed"], 1)
+            self.assertEqual(summary["archived"], 1)
+            self.assertEqual(summary["paused_reason"], "")
+            self.assertEqual(summary["auth_suspected_streak"], 0)
+            self.assertEqual(len(harness.archived_urls), 2)
+            state = harness.state()
+            self.assertEqual(state["items"]["1"]["status"], "pending")
+            self.assertEqual(state["items"]["1"]["attempts"], 1)
+            self.assertIn("3MF", state["items"]["1"]["last_error"])
+            self.assertEqual(state["items"]["2"]["status"], "archived")
+            self.assertEqual(state["auth_suspected_streak"], 0)
+            self.assertEqual(state["paused_reason"], "")
+            pause_notes = [n for n in harness.notifications if "暂停" in n[0]]
+            self.assertEqual(pause_notes, [])
+
+    def test_three_consecutive_auth_failures_pause_and_notify_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(
+                tmp,
+                ["1", "2", "3", "4"],
+                archive_behavior={
+                    "1": "missing",
+                    "2": "HTTP 403 cookie 失效",
+                    "3": "需要验证",
+                },
+            )
+            summary = harness.service.run_once(reason="manual")
+            self.assertEqual(summary["failed"], 3)
+            self.assertEqual(summary["archived"], 0)
             self.assertEqual(summary["paused_reason"], "auth_suspected")
-            self.assertEqual(len(harness.archived_urls), 1)  # 立即停，不撞第二个
+            self.assertEqual(summary["auth_suspected_streak"], 3)
+            self.assertEqual(len(harness.archived_urls), 3)  # 第 4 个不再尝试
+            state = harness.state()
+            self.assertEqual(state["auth_suspected_streak"], 3)
+            for design_id in ("1", "2", "3"):
+                self.assertEqual(state["items"][design_id]["status"], "pending")
+                self.assertEqual(state["items"][design_id]["attempts"], 1)
+            self.assertEqual(state["items"]["4"]["attempts"], 0)
             pause_notes = [n for n in harness.notifications if "暂停" in n[0]]
             self.assertEqual(len(pause_notes), 1)
-            # 定时轮询在暂停期间跳过
+            self.assertIn("连续 3 个模型", pause_notes[0][1])
+            # 定时轮询在暂停期间跳过，连续计数保留
             summary2 = harness.service.run_once(reason="scheduled")
             self.assertEqual(summary2.get("skipped"), "paused")
-            self.assertEqual(len(harness.archived_urls), 1)
+            self.assertEqual(summary2["auth_suspected_streak"], 3)
+            self.assertEqual(len(harness.archived_urls), 3)
+            # 手动 resume 清暂停与连续计数
+            harness.service.resume()
+            state = harness.state()
+            self.assertEqual(state["paused_reason"], "")
+            self.assertEqual(state["auth_suspected_streak"], 0)
 
-    def test_missing_3mf_treated_as_auth_pause(self):
+    def test_success_resets_auth_streak_before_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(
+                tmp,
+                ["1", "2", "3", "4"],
+                archive_behavior={
+                    "1": "missing",
+                    "3": "HTTP 401 unauthorized",
+                    "4": "missing",
+                },
+            )
+            summary = harness.service.run_once(reason="manual")
+            self.assertEqual(summary["archived"], 1)
+            self.assertEqual(summary["failed"], 3)
+            self.assertEqual(summary["paused_reason"], "")
+            # 模型 2 成功后清零，之后两个疑似验证失败只累计到 2
+            self.assertEqual(summary["auth_suspected_streak"], 2)
+            self.assertEqual(harness.state()["auth_suspected_streak"], 2)
+            self.assertEqual(len(harness.archived_urls), 4)
+
+    def test_auth_streak_persists_across_rounds_until_manual_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(
+                tmp,
+                ["1", "2", "3"],
+                config={"daily_cap": 2},
+                archive_behavior={
+                    "1": "missing",
+                    "2": "missing",
+                    "3": "missing",
+                },
+            )
+            harness.now = datetime(2026, 12, 19, 3, 0, 0)  # 归档窗口内
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["failed"], 2)
+            self.assertEqual(summary["paused_reason"], "")
+            self.assertEqual(summary["auth_suspected_streak"], 2)
+
+            harness.now += timedelta(days=1)
+            summary2 = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary2["failed"], 1)
+            self.assertEqual(summary2["paused_reason"], "auth_suspected")
+            self.assertEqual(summary2["auth_suspected_streak"], 3)
+
+            # 手动立即同步清零连续计数；本轮单个 missing 不再立即暂停
+            harness.now += timedelta(days=1)
+            summary3 = harness.service.run_once(reason="manual")
+            self.assertEqual(summary3["failed"], 2)
+            self.assertEqual(summary3["paused_reason"], "")
+            self.assertEqual(summary3["auth_suspected_streak"], 2)
+
+    def test_missing_3mf_attempt_limit_marks_failed_without_pause(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = _ServiceHarness(
                 tmp, ["1"], archive_behavior={"1": "missing"}
             )
-            summary = harness.service.run_once(reason="manual")
-            self.assertEqual(summary["failed"], 1)
-            self.assertEqual(summary["paused_reason"], "auth_suspected")
+            for expected_attempts in (1, 2, 3):
+                summary = harness.service.run_once(reason="manual")
+                self.assertEqual(summary["failed"], 1)
+                self.assertEqual(summary["paused_reason"], "")
+                self.assertEqual(summary["auth_suspected_streak"], 1)
+                state = harness.state()
+                self.assertEqual(
+                    state["items"]["1"]["attempts"], expected_attempts
+                )
+                self.assertEqual(
+                    state["items"]["1"]["status"],
+                    "failed" if expected_attempts == 3 else "pending",
+                )
 
     def test_unfavorite_never_deletes_local_or_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +594,123 @@ class ServiceSyncTest(unittest.TestCase):
             result = harness.service.probe()
             self.assertFalse(result["ok"])
             self.assertIn("Cookie", result["error"])
+
+
+class ArchiveWindowTest(unittest.TestCase):
+    def test_window_membership(self):
+        at = lambda h, m=0: datetime(2026, 12, 18, h, m)
+        # 默认凌晨 2-8
+        self.assertFalse(is_in_archive_window(at(1, 59), 2, 8))
+        self.assertTrue(is_in_archive_window(at(2, 0), 2, 8))
+        self.assertTrue(is_in_archive_window(at(7, 59), 2, 8))
+        self.assertFalse(is_in_archive_window(at(8, 0), 2, 8))
+        self.assertFalse(is_in_archive_window(at(16, 0), 2, 8))
+        # 跨午夜 23-5
+        self.assertTrue(is_in_archive_window(at(23, 30), 23, 5))
+        self.assertTrue(is_in_archive_window(at(0, 30), 23, 5))
+        self.assertTrue(is_in_archive_window(at(4, 59), 23, 5))
+        self.assertFalse(is_in_archive_window(at(5, 0), 23, 5))
+        self.assertFalse(is_in_archive_window(at(12, 0), 23, 5))
+        # 起止相同 = 全天不限
+        for h in (0, 2, 12, 23):
+            self.assertTrue(is_in_archive_window(at(h), 2, 2))
+
+    def test_next_window_start(self):
+        self.assertEqual(
+            next_archive_window_start(datetime(2026, 12, 18, 16, 0), 2, 8),
+            datetime(2026, 12, 19, 2, 0),
+        )
+        self.assertEqual(
+            next_archive_window_start(datetime(2026, 12, 18, 1, 0), 2, 8),
+            datetime(2026, 12, 18, 2, 0),
+        )
+        self.assertEqual(
+            next_archive_window_start(datetime(2026, 12, 18, 12, 0), 23, 5),
+            datetime(2026, 12, 18, 23, 0),
+        )
+        self.assertIsNone(
+            next_archive_window_start(datetime(2026, 12, 18, 12, 0), 2, 2)
+        )
+
+    def test_config_defaults_and_clamp(self):
+        cfg = normalize_favorites_sync_config({})
+        self.assertEqual(cfg["archive_window_start_hour"], 2)
+        self.assertEqual(cfg["archive_window_end_hour"], 8)
+        cfg = normalize_favorites_sync_config(
+            {"archive_window_start_hour": 0, "archive_window_end_hour": 99}
+        )
+        self.assertEqual(cfg["archive_window_start_hour"], 0)
+        self.assertEqual(cfg["archive_window_end_hour"], 23)
+        cfg = normalize_favorites_sync_config(
+            {"archive_window_start_hour": "x", "archive_window_end_hour": None}
+        )
+        self.assertEqual(cfg["archive_window_start_hour"], 2)
+        self.assertEqual(cfg["archive_window_end_hour"], 8)
+
+    def test_scheduled_outside_window_only_enqueues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1", "2"])  # 默认窗口 2-8
+            harness.now = datetime(2026, 12, 18, 16, 0)  # 窗口外
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["new_found"], 2)  # diff 入队照常
+            self.assertEqual(summary["archived"], 0)
+            self.assertEqual(summary["skipped_outside_window"], 2)
+            self.assertEqual(harness.archived_urls, [])
+            state = harness.state()
+            self.assertEqual(state["items"]["1"]["status"], "pending")
+            # 状态接口带窗口信息
+            status = harness.service.status()
+            self.assertFalse(status["archive_window"]["in_window"])
+            self.assertEqual(
+                status["archive_window"]["next_start_at"], "2026-12-19T02:00:00"
+            )
+            # 进入窗口后定时轮次正常归档
+            harness.now = datetime(2026, 12, 19, 2, 5)
+            summary2 = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary2["archived"], 2)
+            self.assertEqual(summary2["pending_remaining"], 0)
+
+    def test_manual_run_now_bypasses_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1"])
+            harness.now = datetime(2026, 12, 18, 16, 0)  # 窗口外
+            summary = harness.service.run_once(reason="manual")
+            self.assertEqual(summary["archived"], 1)
+            self.assertEqual(summary["skipped_outside_window"], 0)
+
+    def test_crossing_window_end_stops_after_current(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1", "2", "3"])
+            harness.now = datetime(2026, 12, 19, 7, 50)  # 窗口内
+            original_archive = harness._archive
+
+            def slow_archive(url):
+                result = original_archive(url)
+                harness.now = datetime(2026, 12, 19, 8, 10)  # 跨出窗口
+                return result
+
+            harness.service._archive_fn = slow_archive
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["archived"], 1)  # 当前模型完成
+            self.assertEqual(summary["skipped_outside_window"], 2)  # 不再取下一个
+            self.assertEqual(summary["pending_remaining"], 2)
+            # 跨出窗口停下不应消耗次日额度：daily 只计了 1
+            self.assertEqual(harness.state()["daily"]["count"], 1)
+
+    def test_all_day_window_scheduled_archives_anytime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(
+                tmp,
+                ["1"],
+                config={
+                    "archive_window_start_hour": 2,
+                    "archive_window_end_hour": 2,
+                },
+            )
+            harness.now = datetime(2026, 12, 18, 16, 0)
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["archived"], 1)
+            self.assertTrue(harness.service.status()["archive_window"]["all_day"])
 
 
 if __name__ == "__main__":

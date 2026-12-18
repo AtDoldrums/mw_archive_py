@@ -8,15 +8,19 @@
 - 首次轮询把全部收藏纳入待补队列（分批低频、每日上限、断点续跑）；
   之后新出现的收藏优先级高于首次补存队列。
 - 取消收藏只会让模型不再出现在收藏列表中，本地归档与状态记录永不删除。
-- 疑似 Cookie 失效/触发验证时立即暂停本轮并通知，等待人工处理后
-  resume / run-now，不会拿失效 Cookie 反复撞接口。
+- 单个模型归档出现疑似 Cookie 失效/触发验证时只记录失败并继续下一个；
+  连续 3 个模型都疑似验证失败才暂停本轮并通知，等待人工处理后
+  resume / run-now。收藏列表拉取本身 401/403 仍立即暂停。
+- 归档时间窗口（默认凌晨 2-8 点）：定时轮询照常拉收藏列表做 diff，
+  但实际归档只在窗口内执行，窗口外新发现的收藏只入队；手动 run-now
+  绕过窗口立即归档。后台线程会在窗口开始时刻唤醒，保证凌晨准时开跑。
 """
 
 import json
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -27,6 +31,8 @@ DEFAULT_FAVORITES_SYNC_CONFIG = {
     "poll_interval_hours": 6,
     "daily_cap": 60,
     "min_interval_seconds": 120,
+    "archive_window_start_hour": 2,
+    "archive_window_end_hour": 8,
     "platform": "cn",
 }
 
@@ -59,6 +65,7 @@ BROWSER_UA = (
 )
 
 MAX_ATTEMPTS = 3
+AUTH_SUSPECTED_STREAK_LIMIT = 3
 _PAGE_LIMIT = 100
 _MAX_PAGES = 50
 
@@ -118,9 +125,43 @@ def normalize_favorites_sync_config(raw) -> dict:
     except (TypeError, ValueError):
         cfg["min_interval_seconds"] = 120
     cfg["min_interval_seconds"] = min(max(cfg["min_interval_seconds"], 0), 3600)
+    for key, default in (
+        ("archive_window_start_hour", 2),
+        ("archive_window_end_hour", 8),
+    ):
+        try:
+            hour = int(cfg.get(key))
+        except (TypeError, ValueError):
+            hour = default
+        cfg[key] = min(max(hour, 0), 23)
     # 目前仅支持国内站
     cfg["platform"] = "cn"
     return cfg
+
+
+def is_in_archive_window(now: datetime, start_hour: int, end_hour: int) -> bool:
+    """归档窗口判定（按整点小时，[start, end)）。
+
+    start == end 表示全天不限；start > end 表示跨午夜窗口（如 23-5）。
+    """
+    if start_hour == end_hour:
+        return True
+    hour = now.hour
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def next_archive_window_start(
+    now: datetime, start_hour: int, end_hour: int
+) -> Optional[datetime]:
+    """下一次窗口开始时刻；全天不限时返回 None。"""
+    if start_hour == end_hour:
+        return None
+    candidate = now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
 
 
 def _parse_cookies(cookie_str: str) -> Dict[str, str]:
@@ -769,6 +810,7 @@ def _empty_state() -> dict:
         "daily": {"date": "", "count": 0},
         "initial_poll_done": False,
         "paused_reason": "",
+        "auth_suspected_streak": 0,
         "last_favorites_count": 0,
         "last_probe": {},
         "backfill_completed_notified": False,
@@ -845,6 +887,12 @@ class FavoritesSyncService:
             state["items"] = {}
         if not isinstance(state.get("daily"), dict):
             state["daily"] = {"date": "", "count": 0}
+        try:
+            state["auth_suspected_streak"] = max(
+                int(state.get("auth_suspected_streak") or 0), 0
+            )
+        except (TypeError, ValueError):
+            state["auth_suspected_streak"] = 0
         return state
 
     def _save_state_locked(self):
@@ -890,17 +938,35 @@ class FavoritesSyncService:
         counts["known_items"] = len(self._state["items"])
         return counts
 
+    def archive_window_status(self, cfg: Optional[dict] = None) -> dict:
+        cfg = cfg or self.config()
+        start = int(cfg["archive_window_start_hour"])
+        end = int(cfg["archive_window_end_hour"])
+        now = self._now_fn()
+        nxt = next_archive_window_start(now, start, end)
+        return {
+            "start_hour": start,
+            "end_hour": end,
+            "all_day": start == end,
+            "in_window": is_in_archive_window(now, start, end),
+            "next_start_at": nxt.isoformat(timespec="seconds") if nxt else "",
+        }
+
     def status(self) -> dict:
         with self._state_lock:
             counts = self._counts_locked()
             return {
                 "config": self.config(),
+                "archive_window": self.archive_window_status(),
                 "counts": counts,
                 "running": self._running_round,
                 "thread_alive": bool(self._thread and self._thread.is_alive()),
                 "last_poll_at": self._state.get("last_poll_at") or "",
                 "last_error": self._state.get("last_error") or "",
                 "paused_reason": self._state.get("paused_reason") or "",
+                "auth_suspected_streak": int(
+                    self._state.get("auth_suspected_streak") or 0
+                ),
                 "daily": dict(self._state.get("daily") or {}),
                 "initial_poll_done": bool(self._state.get("initial_poll_done")),
                 "last_probe": self._state.get("last_probe") or {},
@@ -947,7 +1013,13 @@ class FavoritesSyncService:
 
     def run_once(self, reason: str = "scheduled") -> dict:
         if not self._run_lock.acquire(blocking=False):
-            return {"ok": False, "skipped": "already_running"}
+            with self._state_lock:
+                streak = int(self._state.get("auth_suspected_streak") or 0)
+            return {
+                "ok": False,
+                "skipped": "already_running",
+                "auth_suspected_streak": streak,
+            }
         self._running_round = True
         try:
             return self._run_once_locked(reason)
@@ -966,18 +1038,27 @@ class FavoritesSyncService:
             "failed": 0,
             "pending_remaining": 0,
             "skipped_daily_cap": 0,
+            "skipped_outside_window": 0,
+            "archive_window": self.archive_window_status(cfg),
             "paused_reason": "",
+            "auth_suspected_streak": 0,
             "error": "",
         }
 
         with self._state_lock:
             paused = str(self._state.get("paused_reason") or "")
+            summary["auth_suspected_streak"] = int(
+                self._state.get("auth_suspected_streak") or 0
+            )
             if paused and reason == "scheduled":
                 summary.update(ok=False, skipped="paused", paused_reason=paused)
                 return summary
-            if paused and reason == "manual":
-                # 人工立即同步视为已处理暂停原因（如已更新 Cookie），清暂停重试
+            if reason == "manual":
+                # 人工立即同步视为已处理暂停原因（如已更新 Cookie），
+                # 清暂停与连续疑似验证失败计数后重试。
                 self._state["paused_reason"] = ""
+                self._state["auth_suspected_streak"] = 0
+                summary["auth_suspected_streak"] = 0
                 self._save_state_locked()
 
         try:
@@ -1078,15 +1159,42 @@ class FavoritesSyncService:
 
         daily_cap = cfg["daily_cap"]
         min_interval = cfg["min_interval_seconds"]
-        today = self._now_fn().strftime("%Y-%m-%d")
+        window_start = int(cfg["archive_window_start_hour"])
+        window_end = int(cfg["archive_window_end_hour"])
+        # 手动 run-now 绕过窗口立即归档；定时轮次只在窗口内归档，
+        # 窗口外只做上面的 diff 入队。归档中跨出窗口：当前模型完成后
+        # 在取下一个之前停下。
+        bypass_window = reason == "manual"
         attempted_this_round = 0
         auth_paused = False
+
+        def _outside_window() -> bool:
+            return not bypass_window and not is_in_archive_window(
+                self._now_fn(), window_start, window_end
+            )
 
         for design_id in queue:
             if self._stop_event.is_set():
                 break
+            if _outside_window():
+                summary["skipped_outside_window"] = len(queue) - attempted_this_round
+                break
+            with self._state_lock:
+                item = self._state["items"].get(design_id)
+                if not item or item.get("status") != "pending":
+                    continue
+
+            if attempted_this_round > 0 and min_interval > 0:
+                self._sleep_fn(min_interval)
+                if _outside_window():
+                    summary["skipped_outside_window"] = (
+                        len(queue) - attempted_this_round
+                    )
+                    break
+
             with self._state_lock:
                 daily = self._state.setdefault("daily", {"date": "", "count": 0})
+                today = self._now_fn().strftime("%Y-%m-%d")
                 if daily.get("date") != today:
                     daily["date"] = today
                     daily["count"] = 0
@@ -1099,34 +1207,51 @@ class FavoritesSyncService:
                 daily["count"] = int(daily.get("count") or 0) + 1
                 self._save_state_locked()
 
-            if attempted_this_round > 0 and min_interval > 0:
-                self._sleep_fn(min_interval)
             attempted_this_round += 1
             url = MODEL_URL_TEMPLATE.format(design_id=design_id)
             self._log("info", "收藏同步归档模型 %s", design_id)
+            missing_3mf = False
             try:
                 result = self._archive_fn(url) or {}
                 missing = result.get("missing_3mf") or []
                 if missing:
+                    missing_3mf = True
                     raise RuntimeError(
                         f"模型 {design_id} 归档存在 {len(missing)} 个 3MF 下载失败，"
                         "疑似 Cookie 触发验证"
                     )
             except Exception as exc:
                 error = _sanitize_error(exc, cookie)
+                auth_suspected = missing_3mf or is_auth_error_text(error)
                 with self._state_lock:
                     item = self._state["items"].get(design_id) or {}
                     item["attempts"] = int(item.get("attempts") or 0) + 1
                     item["last_error"] = error
-                    if item["attempts"] >= MAX_ATTEMPTS:
-                        item["status"] = "failed"
+                    item["status"] = (
+                        "failed" if item["attempts"] >= MAX_ATTEMPTS else "pending"
+                    )
                     self._state["items"][design_id] = item
                     self._state["last_error"] = error
+                    if auth_suspected:
+                        self._state["auth_suspected_streak"] = (
+                            int(self._state.get("auth_suspected_streak") or 0) + 1
+                        )
+                    summary["auth_suspected_streak"] = int(
+                        self._state.get("auth_suspected_streak") or 0
+                    )
                     self._save_state_locked()
                 summary["failed"] += 1
                 self._log("warning", "收藏同步归档失败 %s: %s", design_id, error)
-                if is_auth_error_text(error):
-                    self._pause_with_notify("auth_suspected", error)
+                if (
+                    auth_suspected
+                    and summary["auth_suspected_streak"]
+                    >= AUTH_SUSPECTED_STREAK_LIMIT
+                ):
+                    self._pause_with_notify(
+                        "auth_suspected",
+                        error,
+                        auth_suspected_streak=summary["auth_suspected_streak"],
+                    )
                     summary["paused_reason"] = "auth_suspected"
                     auth_paused = True
                     break
@@ -1138,6 +1263,8 @@ class FavoritesSyncService:
                 item["archived_at"] = self._now_iso()
                 item["last_error"] = ""
                 self._state["items"][design_id] = item
+                self._state["auth_suspected_streak"] = 0
+                summary["auth_suspected_streak"] = 0
                 self._save_state_locked()
             summary["archived"] += 1
 
@@ -1172,19 +1299,37 @@ class FavoritesSyncService:
             )
             if summary["skipped_daily_cap"]:
                 detail += f"已达每日上限 {daily_cap}，其余明日继续。"
+            if summary["skipped_outside_window"]:
+                win = summary["archive_window"]
+                detail += (
+                    f"当前不在归档窗口（{win['start_hour']}:00-{win['end_hour']}:00）内，"
+                    f"{summary['skipped_outside_window']} 个待补将在窗口内归档"
+                    f"（下次窗口 {win['next_start_at']}）。"
+                )
             self._notify(title, detail)
         return summary
 
-    def _pause_with_notify(self, reason: str, error: str):
+    def _pause_with_notify(
+        self,
+        reason: str,
+        error: str,
+        auth_suspected_streak: Optional[int] = None,
+    ):
+        detail = error
+        if auth_suspected_streak:
+            detail = (
+                f"连续 {auth_suspected_streak} 个模型归档出现疑似 Cookie/验证失败，"
+                f"已暂停整轮同步。最近错误：{error}"
+            )
         with self._state_lock:
             already = str(self._state.get("paused_reason") or "") == reason
             self._state["paused_reason"] = reason
-            self._state["last_error"] = error
+            self._state["last_error"] = detail
             self._save_state_locked()
         if not already:
             self._notify(
                 "收藏夹同步已暂停",
-                f"{error}。处理后在控制台点「立即同步」或恢复同步即可继续，"
+                f"{detail}。处理后在控制台点「立即同步」或恢复同步即可继续，"
                 "本地已归档模型不受影响。",
             )
 
@@ -1198,6 +1343,7 @@ class FavoritesSyncService:
     def resume(self):
         with self._state_lock:
             self._state["paused_reason"] = ""
+            self._state["auth_suspected_streak"] = 0
             self._save_state_locked()
         self._wake_event.set()
 
@@ -1215,9 +1361,12 @@ class FavoritesSyncService:
         return reset
 
     def run_now(self) -> dict:
-        """异步触发一轮同步（受同样每日上限/间隔约束）。"""
+        """异步触发一轮同步：绕过归档窗口，受同样每日上限/间隔约束。"""
         if self._running_round:
             return {"ok": False, "skipped": "already_running"}
+        with self._state_lock:
+            self._state["auth_suspected_streak"] = 0
+            self._save_state_locked()
         thread = threading.Thread(
             target=self.run_once,
             kwargs={"reason": "manual"},
@@ -1268,6 +1417,22 @@ class FavoritesSyncService:
                     self.run_once(reason="scheduled")
                 except Exception as exc:
                     self._log("warning", "收藏同步轮询异常: %s", _sanitize_error(exc))
-            interval_seconds = self.config()["poll_interval_hours"] * 3600
-            self._wake_event.wait(timeout=interval_seconds)
+            cfg = self.config()
+            wait_seconds = cfg["poll_interval_hours"] * 3600
+            # 窗口外时提前在窗口开始时刻唤醒，保证凌晨准时开跑，
+            # 不必等下一个轮询周期（轮询本身仍按 poll_interval 做 diff）
+            nxt = next_archive_window_start(
+                self._now_fn(),
+                int(cfg["archive_window_start_hour"]),
+                int(cfg["archive_window_end_hour"]),
+            )
+            if nxt is not None and not is_in_archive_window(
+                self._now_fn(),
+                int(cfg["archive_window_start_hour"]),
+                int(cfg["archive_window_end_hour"]),
+            ):
+                until_window = (nxt - self._now_fn()).total_seconds()
+                if until_window > 0:
+                    wait_seconds = min(wait_seconds, until_window)
+            self._wake_event.wait(timeout=wait_seconds)
             self._wake_event.clear()

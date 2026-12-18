@@ -17,6 +17,7 @@ import requests
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -48,10 +49,13 @@ from gallery_index import (
     GALLERY_INDEX_PATH,
     get_gallery_items,
     load_gallery_index_payload,
+    paginate_gallery,
     rebuild_gallery_index,
+    slim_gallery_entry,
     remove_gallery_index_entries,
     upsert_gallery_index_entry,
 )
+from thumbnails import IMAGE_EXTENSIONS as THUMB_IMAGE_EXTENSIONS, get_or_create_thumbnail
 from local_3mf_organizer import (
     DEFAULT_ORGANIZER_CONFIG,
     build_runtime_local_3mf_organizer_config,
@@ -3310,6 +3314,72 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+class CacheControlMiddleware:
+    """给图片/静态文件加长缓存（保留 Starlette 的 ETag/Last-Modified 条件请求）。
+
+    纯 ASGI 实现，只改 response.start 的头，不缓冲响应体，FileResponse 流式不受影响。
+    - 模型图片/缩略图/静态图片：30 天 immutable（文件名即内容标识，替换同名图需换名或等过期）
+    - 带 ?v= 版本号的 js/css：1 年 immutable；无版本号的 js/css：1 小时
+    - API JSON/HTML 不加缓存头。
+    """
+
+    _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".ico", ".svg")
+    _IMAGE_PREFIXES = ("/files/", "/api/thumb/", "/static/imgs/")
+    _STATIC_SUFFIXES = (".js", ".css", ".woff", ".woff2", ".ttf")
+
+    def __init__(self, app):
+        self.app = app
+
+    def _cache_value(self, path: str, query: str):
+        lower = path.lower()
+        if lower.startswith(self._IMAGE_PREFIXES) and lower.endswith(self._IMAGE_SUFFIXES):
+            return "public, max-age=2592000, immutable"
+        if "/file/" in lower and lower.endswith(self._IMAGE_SUFFIXES):
+            return "public, max-age=2592000, immutable"
+        if lower.startswith("/static/") and lower.endswith(self._STATIC_SUFFIXES):
+            if "v=" in query:
+                return "public, max-age=31536000, immutable"
+            return "public, max-age=3600"
+        if lower.startswith("/h5/") and lower.endswith(self._IMAGE_SUFFIXES + self._STATIC_SUFFIXES):
+            return "public, max-age=604800, immutable"
+        return None
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        cache_value = self._cache_value(scope.get("path") or "", (scope.get("query_string") or b"").decode("latin-1"))
+        if not cache_value:
+            await self.app(scope, receive, send)
+            return
+
+        request_headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        if_none_match = request_headers.get(b"if-none-match", b"").decode("latin-1").strip()
+        state = {"not_modified": False}
+
+        async def send_with_cache(message):
+            if message.get("type") == "http.response.start" and int(message.get("status") or 0) in (200, 304):
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", cache_value.encode("latin-1")))
+                etag = next((v.decode("latin-1") for k, v in headers if k.lower() == b"etag"), "")
+                if if_none_match and etag and if_none_match in (etag, "*") and int(message.get("status") or 0) == 200:
+                    state["not_modified"] = True
+                    headers = [(k, v) for k, v in headers if k.lower() not in (b"content-length", b"content-type")]
+                    message = {**message, "status": 304, "headers": headers}
+                else:
+                    message = {**message, "headers": headers}
+            elif message.get("type") == "http.response.body" and state["not_modified"]:
+                message = {"type": "http.response.body", "body": b"", "more_body": False}
+            await send(message)
+
+        await self.app(scope, receive, send_with_cache)
+
+
+app.add_middleware(CacheControlMiddleware)
+
 CFG = load_config()
 ensure_runtime_support_files(CFG)
 ensure_manual_counter_file(CFG)
@@ -3511,7 +3581,7 @@ async def shutdown_events():
 
 
 @app.get("/")
-async def gallery_page():
+def gallery_page():
     return FileResponse(BASE_DIR / "templates" / "gallery.html")
 
 
@@ -3531,17 +3601,17 @@ def _resolve_h5_dist_file(path: str = "") -> Path:
 
 
 @app.get("/h5")
-async def h5_page():
+def h5_page():
     return FileResponse(_resolve_h5_dist_file())
 
 
 @app.get("/h5/{path:path}")
-async def h5_page_with_path(path: str):
+def h5_page_with_path(path: str):
     return FileResponse(_resolve_h5_dist_file(path))
 
 
 @app.get("/config")
-async def config_page(request: Request):
+def config_page(request: Request):
     project_version = load_project_version()
     return templates.TemplateResponse(
         "config.html",
@@ -3555,7 +3625,7 @@ async def config_page(request: Request):
 
 
 @app.get("/api/config")
-async def api_config():
+def api_config():
     cfg = load_config()
     cookie_path = Path(cfg["cookie_file"])
     cookie_time = cookie_path.stat().st_mtime if cookie_path.exists() else None
@@ -3602,7 +3672,7 @@ async def api_config():
 
 
 @app.get("/api/notify-config")
-async def api_get_notify_config():
+def api_get_notify_config():
     return {
         "web_base_url": str(get_notify_web_base_url() or "http://127.0.0.1:8000").strip(),
         "telegram": get_telegram_runtime_cfg(),
@@ -3611,7 +3681,7 @@ async def api_get_notify_config():
 
 
 @app.post("/api/notify-config")
-async def api_save_notify_config(body: dict):
+def api_save_notify_config(body: dict):
     payload = body or {}
     shared_web_base = str(payload.get("web_base_url") or "").strip()
     tg_payload = payload.get("telegram") if isinstance(payload.get("telegram"), dict) else {}
@@ -3648,7 +3718,7 @@ async def api_save_notify_config(body: dict):
 
 
 @app.post("/api/notify-test")
-async def api_notify_test(body: dict = None):
+def api_notify_test(body: dict = None):
     payload = body or {}
     channel = str(payload.get("channel") or "").strip().lower()
     if channel:
@@ -3674,12 +3744,12 @@ async def api_notify_test(body: dict = None):
 
 
 @app.get("/api/folder-open/config")
-async def api_get_folder_open_config():
+def api_get_folder_open_config():
     return {"status": "ok", "config": get_folder_open_runtime_cfg()}
 
 
 @app.post("/api/folder-open/config")
-async def api_save_folder_open_config(body: dict):
+def api_save_folder_open_config(body: dict):
     payload = body or {}
     incoming = payload.get("folder_open") if isinstance(payload.get("folder_open"), dict) else payload
     local_real_root = str(incoming.get("local_real_root_path") or "").strip()
@@ -3703,7 +3773,7 @@ async def api_save_folder_open_config(body: dict):
 
 
 @app.get("/api/local-batch-import/config")
-async def api_get_local_batch_import_config():
+def api_get_local_batch_import_config():
     raw_cfg = load_raw_config()
     runtime_cfg = load_config()
     batch_state = load_batch_import_state()
@@ -3715,7 +3785,7 @@ async def api_get_local_batch_import_config():
 
 
 @app.post("/api/local-batch-import/config")
-async def api_save_local_batch_import_config(body: dict):
+def api_save_local_batch_import_config(body: dict):
     payload = body or {}
     incoming = payload.get("local_batch_import") if isinstance(payload.get("local_batch_import"), dict) else payload
     local_cfg = normalize_batch_import_config(incoming)
@@ -3734,7 +3804,7 @@ async def api_save_local_batch_import_config(body: dict):
 
 
 @app.get("/api/local-3mf-organizer/config")
-async def api_get_local_3mf_organizer_config():
+def api_get_local_3mf_organizer_config():
     raw_cfg = load_raw_config()
     runtime_cfg = load_config()
     organizer_state = load_local_3mf_organizer_state()
@@ -3748,7 +3818,7 @@ async def api_get_local_3mf_organizer_config():
 
 
 @app.post("/api/local-3mf-organizer/config")
-async def api_save_local_3mf_organizer_config(body: dict):
+def api_save_local_3mf_organizer_config(body: dict):
     payload = body or {}
     incoming = payload.get("local_3mf_organizer") if isinstance(payload.get("local_3mf_organizer"), dict) else payload
     organizer_cfg = normalize_local_3mf_organizer_config(incoming)
@@ -3766,7 +3836,7 @@ async def api_save_local_3mf_organizer_config(body: dict):
 
 
 @app.post("/api/local-3mf-organizer/run")
-async def api_run_local_3mf_organizer(body: dict):
+def api_run_local_3mf_organizer(body: dict):
     payload = body or {}
     cfg_now = load_config()
     runtime_cfg = cfg_now.get("local_3mf_organizer") if isinstance(cfg_now.get("local_3mf_organizer"), dict) else {}
@@ -3782,7 +3852,7 @@ async def api_run_local_3mf_organizer(body: dict):
 
 
 @app.post("/api/local-batch-import/scan")
-async def api_local_batch_import_scan(body: dict):
+def api_local_batch_import_scan(body: dict):
     payload = body or {}
     paths = payload.get("paths") if isinstance(payload.get("paths"), list) else None
     force = bool(payload.get("force", False))
@@ -3791,7 +3861,7 @@ async def api_local_batch_import_scan(body: dict):
 
 
 @app.post("/api/local-batch-import/run")
-async def api_local_batch_import_run(body: dict):
+def api_local_batch_import_run(body: dict):
     payload = body or {}
     paths = payload.get("paths") if isinstance(payload.get("paths"), list) else None
     force = bool(payload.get("force", False))
@@ -3803,7 +3873,7 @@ async def api_local_batch_import_run(body: dict):
 
 
 @app.post("/api/local-batch-import/run-upload")
-async def api_local_batch_import_run_upload(
+def api_local_batch_import_run_upload(
     files: List[UploadFile] = File(...),
     force: str = Form("true"),
 ):
@@ -3826,7 +3896,7 @@ async def api_local_batch_import_run_upload(
                 continue
             safe_name = sanitize_filename(Path(rel_path).name) or f"upload_{idx}.3mf"
             staged = session_dir / f"{idx:04d}_{safe_name}"
-            data = await upload.read()
+            data = upload.file.read()
             if not data:
                 skipped_files.append(raw_name)
                 continue
@@ -3853,12 +3923,12 @@ async def api_local_batch_import_run_upload(
 
 
 @app.get("/api/favorites-sync/status")
-async def api_favorites_sync_status():
+def api_favorites_sync_status():
     return {"status": "ok", **FAVORITES_SYNC_SERVICE.status()}
 
 
 @app.post("/api/favorites-sync/config")
-async def api_save_favorites_sync_config(body: dict):
+def api_save_favorites_sync_config(body: dict):
     payload = body or {}
     incoming = (
         payload.get("favorites_sync")
@@ -3883,30 +3953,30 @@ async def api_save_favorites_sync_config(body: dict):
 
 
 @app.post("/api/favorites-sync/probe")
-async def api_favorites_sync_probe(body: dict = None):
+def api_favorites_sync_probe(body: dict = None):
     # 只拉收藏列表验证接口形状，不归档
     return {"status": "ok", **FAVORITES_SYNC_SERVICE.probe()}
 
 
 @app.post("/api/favorites-sync/run-now")
-async def api_favorites_sync_run_now(body: dict = None):
+def api_favorites_sync_run_now(body: dict = None):
     return {"status": "ok", **FAVORITES_SYNC_SERVICE.run_now()}
 
 
 @app.post("/api/favorites-sync/resume")
-async def api_favorites_sync_resume(body: dict = None):
+def api_favorites_sync_resume(body: dict = None):
     FAVORITES_SYNC_SERVICE.resume()
     return {"status": "ok", **FAVORITES_SYNC_SERVICE.status()}
 
 
 @app.post("/api/favorites-sync/reset-failed")
-async def api_favorites_sync_reset_failed(body: dict = None):
+def api_favorites_sync_reset_failed(body: dict = None):
     reset = FAVORITES_SYNC_SERVICE.reset_failed()
     return {"status": "ok", "reset": reset, **FAVORITES_SYNC_SERVICE.status()}
 
 
 @app.post("/api/cookie")
-async def api_cookie(body: dict):
+def api_cookie(body: dict):
     payload = body or {}
     platform = str(payload.get("platform") or "cn").strip().lower()
     append = bool(payload.get("append", False))
@@ -3942,7 +4012,7 @@ async def api_cookie(body: dict):
 
 
 @app.get("/api/cookies")
-async def api_get_cookies():
+def api_get_cookies():
     return {
         "multi_cookie_enabled": is_multi_cookie_enabled(),
         "cookie_store": load_cookie_store(CFG),
@@ -3951,7 +4021,7 @@ async def api_get_cookies():
 
 
 @app.post("/api/cookies")
-async def api_save_cookies(body: dict):
+def api_save_cookies(body: dict):
     payload = body or {}
     store = payload.get("cookie_store")
     if not isinstance(store, dict):
@@ -3968,7 +4038,7 @@ async def api_save_cookies(body: dict):
 
 
 @app.post("/api/archive")
-async def api_archive(body: dict):
+def api_archive(body: dict):
     url = (body or {}).get("url", "").strip()
     if not url:
         raise HTTPException(400, "url 不能为空")
@@ -4003,7 +4073,7 @@ async def api_archive(body: dict):
 
 
 @app.get("/api/archive/tasks/{task_id}")
-async def api_archive_task(task_id: str):
+def api_archive_task(task_id: str):
     task = get_archive_task(task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
@@ -4011,12 +4081,12 @@ async def api_archive_task(task_id: str):
 
 
 @app.get("/api/archive/queue")
-async def api_archive_queue_status():
+def api_archive_queue_status():
     return {"status": "ok", **get_archive_queue_status()}
 
 
 @app.get("/api/archive/status/{model_id}")
-async def api_archive_status(model_id: str):
+def api_archive_status(model_id: str):
     try:
         return {"status": "ok", **get_model_archive_status_by_id(model_id)}
     except ValueError as e:
@@ -4027,7 +4097,7 @@ async def api_archive_status(model_id: str):
 
 
 @app.post("/api/archive/rebuild-pages")
-async def api_rebuild_archived_pages(body: dict = None):
+def api_rebuild_archived_pages(body: dict = None):
     payload = body or {}
     force = bool(payload.get("force", False))
     backup = bool(payload.get("backup", False))
@@ -4041,12 +4111,12 @@ async def api_rebuild_archived_pages(body: dict = None):
 
 
 @app.get("/api/logs/missing-3mf")
-async def api_missing():
+def api_missing():
     return parse_missing(CFG)
 
 
 @app.post("/api/logs/missing-3mf/redownload")
-async def api_redownload_missing():
+def api_redownload_missing():
     try:
         result = retry_missing_downloads(CFG)
         return {"status": "ok", **result}
@@ -4056,7 +4126,7 @@ async def api_redownload_missing():
 
 
 @app.get("/api/bambu/download/{hex_path}.3mf")
-async def api_bambu_download(hex_path: str):
+def api_bambu_download(hex_path: str):
     import urllib.parse
     logger.info(f"Bambu Studio 请求下载 (Hex的路径): {hex_path}")
     try:
@@ -4080,7 +4150,7 @@ async def api_bambu_download(hex_path: str):
 
 
 @app.get("/api/bambu/model/{model_dir}/instance/{inst_id}.3mf")
-async def api_bambu_download_instance(model_dir: str, inst_id: int):
+def api_bambu_download_instance(model_dir: str, inst_id: int):
     import urllib.parse
 
     target = resolve_model_dir(model_dir)
@@ -4121,7 +4191,7 @@ async def api_bambu_download_instance(model_dir: str, inst_id: int):
 
 
 @app.get("/api/bambu/model/{model_dir}/instance/{inst_id}/{display_name}")
-async def api_bambu_download_instance_named(model_dir: str, inst_id: int, display_name: str):
+def api_bambu_download_instance_named(model_dir: str, inst_id: int, display_name: str):
     import urllib.parse
 
     target = resolve_model_dir(model_dir)
@@ -4164,7 +4234,7 @@ async def api_bambu_download_instance_named(model_dir: str, inst_id: int, displa
 
 
 @app.post("/api/instances/{inst_id}/redownload")
-async def api_redownload_instance(inst_id: int):
+def api_redownload_instance(inst_id: int):
     try:
         result = redownload_instance_by_id(CFG, inst_id)
         if result.get("found", 0) == 0:
@@ -4178,7 +4248,7 @@ async def api_redownload_instance(inst_id: int):
 
 
 @app.post("/api/models/{model_id}/redownload")
-async def api_redownload_model(model_id: int):
+def api_redownload_model(model_id: int):
     try:
         result = redownload_model_by_id(CFG, model_id)
         if result.get("processed", 0) == 0:
@@ -4192,7 +4262,7 @@ async def api_redownload_model(model_id: int):
 
 
 @app.delete("/api/logs/missing-3mf/{index:int}")
-async def api_delete_missing(index: int):
+def api_delete_missing(index: int):
     missing_log = Path(CFG["logs_dir"]) / "missing_3mf.log"
     if not missing_log.exists():
         raise HTTPException(404, "日志不存在")
@@ -4208,18 +4278,37 @@ async def api_delete_missing(index: int):
 
 
 @app.get("/api/gallery")
-async def api_gallery():
-    return scan_gallery(CFG)
+def api_gallery(limit: int = 0, offset: int = 0):
+    items = [slim_gallery_entry(item) for item in scan_gallery(CFG)]
+    return paginate_gallery(items, limit=limit, offset=offset)
+
+
+@app.get("/api/thumb/{model_dir}/{file_path:path}")
+def api_model_thumbnail(model_dir: str, file_path: str, w: int = 480):
+    """模型图片缩略图（落盘缓存于 download_dir/.thumbs）；Pillow 缺失/生成失败回退原图。"""
+    target = resolve_model_dir(model_dir)
+    clean_rel = Path(file_path)
+    if ".." in clean_rel.parts:
+        raise HTTPException(400, "非法路径")
+    full_path = (target / clean_rel).resolve()
+    if not str(full_path).startswith(str(target.resolve())):
+        raise HTTPException(400, "路径越界")
+    if full_path.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+        raise HTTPException(400, "仅支持图片缩略图")
+    if not full_path.is_file():
+        raise HTTPException(404, "文件不存在")
+    thumb = get_or_create_thumbnail(full_path, Path(CFG["download_dir"]) / ".thumbs", int(w or 480))
+    return FileResponse(thumb or full_path)
 
 
 @app.get("/api/mobile/overview")
-async def api_mobile_overview():
+def api_mobile_overview():
     cfg = load_config()
     return build_mobile_overview_payload(cfg)
 
 
 @app.get("/api/mobile/library")
-async def api_mobile_library(refresh: int = 0):
+def api_mobile_library(refresh: int = 0):
     cfg = load_config()
     flags = load_gallery_flags()
     if int(refresh or 0) == 1:
@@ -4231,30 +4320,30 @@ async def api_mobile_library(refresh: int = 0):
 
 
 @app.get("/api/mobile/models/{model_dir}")
-async def api_mobile_model_detail(model_dir: str):
+def api_mobile_model_detail(model_dir: str):
     return build_mobile_model_detail_payload(model_dir)
 
 
 @app.get("/api/mobile/archive-center")
-async def api_mobile_archive_center():
+def api_mobile_archive_center():
     cfg = load_config()
     return build_mobile_archive_center_payload(cfg)
 
 
 @app.get("/api/mobile/settings")
-async def api_mobile_settings():
+def api_mobile_settings():
     cfg = load_config()
     return build_mobile_settings_payload(cfg)
 
 
 @app.get("/api/mobile/tools")
-async def api_mobile_tools():
+def api_mobile_tools():
     cfg = load_config()
     return build_mobile_tools_payload(cfg)
 
 
 @app.post("/api/gallery/rebuild-index")
-async def api_rebuild_gallery_index():
+def api_rebuild_gallery_index():
     try:
         return rebuild_gallery_index_report()
     except Exception as e:
@@ -4263,19 +4352,19 @@ async def api_rebuild_gallery_index():
 
 
 @app.get("/api/gallery/flags")
-async def api_gallery_flags():
+def api_gallery_flags():
     return load_gallery_flags()
 
 
 @app.post("/api/gallery/flags")
-async def api_save_gallery_flags(body: dict):
+def api_save_gallery_flags(body: dict):
     payload = body if isinstance(body, dict) else {}
     save_gallery_flags(payload)
     return {"status": "ok"}
 
 
 @app.get("/api/models/{model_dir}/attachments")
-async def api_list_attachments(model_dir: str):
+def api_list_attachments(model_dir: str):
     target = resolve_model_dir(model_dir)
     attach_dir = target / "file"
     files = list_files_in_dir(attach_dir, image_only=False)
@@ -4285,7 +4374,7 @@ async def api_list_attachments(model_dir: str):
 
 
 @app.post("/api/models/{model_dir}/attachments")
-async def api_upload_attachment(model_dir: str, file: UploadFile = File(...)):
+def api_upload_attachment(model_dir: str, file: UploadFile = File(...)):
     if file is None or not file.filename:
         raise HTTPException(400, "附件不能为空")
     target = resolve_model_dir(model_dir)
@@ -4318,7 +4407,7 @@ async def api_upload_attachment(model_dir: str, file: UploadFile = File(...)):
 
 
 @app.get("/api/models/{model_dir}/printed")
-async def api_list_printed(model_dir: str):
+def api_list_printed(model_dir: str):
     target = resolve_model_dir(model_dir)
     printed_dir = target / "printed"
     files = list_files_in_dir(printed_dir, image_only=True)
@@ -4328,7 +4417,7 @@ async def api_list_printed(model_dir: str):
 
 
 @app.post("/api/models/{model_dir}/printed")
-async def api_upload_printed(model_dir: str, file: UploadFile = File(...)):
+def api_upload_printed(model_dir: str, file: UploadFile = File(...)):
     if file is None or not file.filename:
         raise HTTPException(400, "图片不能为空")
     if not is_image_upload(file):
@@ -4363,13 +4452,13 @@ async def api_upload_printed(model_dir: str, file: UploadFile = File(...)):
 
 
 @app.get("/api/models/{model_dir}/history")
-async def api_model_history(model_dir: str):
+def api_model_history(model_dir: str):
     target = resolve_model_dir(model_dir)
     return {"items": list_model_meta_backups(target)}
 
 
 @app.post("/api/models/{model_dir}/edit")
-async def api_edit_model(
+def api_edit_model(
     model_dir: str,
     title: str = Form(""),
     tags: str = Form(""),
@@ -4465,7 +4554,7 @@ async def api_edit_model(
 
 
 @app.post("/api/models/{model_dir}/history/restore-latest")
-async def api_restore_model_latest_backup(model_dir: str):
+def api_restore_model_latest_backup(model_dir: str):
     target = resolve_model_dir(model_dir)
     meta_path = target / "meta.json"
     backups = list_model_meta_backups(target)
@@ -4499,7 +4588,7 @@ async def api_restore_model_latest_backup(model_dir: str):
 
 
 @app.post("/api/manual/3mf/parse")
-async def api_manual_parse_3mf(files: List[UploadFile] = File(...)):
+def api_manual_parse_3mf(files: List[UploadFile] = File(...)):
     file_list = [f for f in (files or []) if f and f.filename]
     if not file_list:
         raise HTTPException(400, "请至少上传一个 3MF 文件")
@@ -4516,7 +4605,7 @@ async def api_manual_parse_3mf(files: List[UploadFile] = File(...)):
             errors.append({"file": name, "message": "仅支持 .3mf 文件"})
             continue
         try:
-            data = await upload.read()
+            data = upload.file.read()
             if not data:
                 errors.append({"file": name, "message": "文件为空"})
                 continue
@@ -4541,19 +4630,19 @@ async def api_manual_parse_3mf(files: List[UploadFile] = File(...)):
 
 
 @app.delete("/api/manual/drafts/{session_id}")
-async def api_delete_manual_draft(session_id: str):
+def api_delete_manual_draft(session_id: str):
     removed = discard_manual_draft(session_id)
     return {"status": "ok", "removed": removed}
 
 
 @app.post("/api/manual/drafts/{session_id}/discard")
-async def api_discard_manual_draft(session_id: str):
+def api_discard_manual_draft(session_id: str):
     removed = discard_manual_draft(session_id)
     return {"status": "ok", "removed": removed}
 
 
 @app.post("/api/models/{model_dir}/instances/import-3mf")
-async def api_model_add_instance_from_3mf(
+def api_model_add_instance_from_3mf(
     model_dir: str,
     file: UploadFile = File(...),
     title: str = Form(""),
@@ -4583,7 +4672,7 @@ async def api_model_add_instance_from_3mf(
     temp_session = TMP_DIR / "instance_imports" / uuid.uuid4().hex
     temp_session.mkdir(parents=True, exist_ok=True)
     try:
-        parsed = parse_3mf_to_session(await file.read(), file.filename, temp_session, 1)
+        parsed = parse_3mf_to_session(file.file.read(), file.filename, temp_session, 1)
         # 复制 3MF
         src_3mf = temp_session / "instances" / str(parsed.get("instanceFile") or "")
         if not src_3mf.exists():
@@ -4671,7 +4760,7 @@ async def api_model_add_instance_from_3mf(
 
 
 @app.post("/api/models/manual")
-async def api_manual_import(
+def api_manual_import(
     title: str = Form(""),
     modelLink: str = Form(""),
     sourceLink: str = Form(""),
@@ -4842,7 +4931,7 @@ async def api_manual_import(
         storage_name = sanitize_instance_storage_name(source_name, fallback=f"instance_{idx}")
         dest = ensure_unique_path(instances_dir / storage_name)
 
-        raw_data = await upload.read()
+        raw_data = upload.file.read()
         if not raw_data:
             continue
         dest.write_bytes(raw_data)
@@ -5046,7 +5135,7 @@ async def api_manual_import(
 
 
 @app.post("/api/models/{model_dir}/delete")
-async def api_delete_model(model_dir: str):
+def api_delete_model(model_dir: str):
     target = resolve_model_dir(model_dir)
     try:
         shutil.rmtree(target)
@@ -5060,7 +5149,7 @@ async def api_delete_model(model_dir: str):
 
 
 @app.post("/api/models/batch-delete")
-async def api_batch_delete_models(body: dict):
+def api_batch_delete_models(body: dict):
     payload = body if isinstance(body, dict) else {}
     model_dirs_raw = payload.get("model_dirs") if isinstance(payload.get("model_dirs"), list) else []
     model_dirs = []
@@ -5098,7 +5187,7 @@ async def api_batch_delete_models(body: dict):
 # ---------- v2: 模板渲染模型详情页（测试） ----------
 
 @app.get("/api/models/{model_dir}/instances/{inst_id}/download")
-async def api_model_instance_download(model_dir: str, inst_id: int):
+def api_model_instance_download(model_dir: str, inst_id: int):
     import urllib.parse
 
     target = resolve_model_dir(model_dir)
@@ -5139,7 +5228,7 @@ async def api_model_instance_download(model_dir: str, inst_id: int):
     return FileResponse(full_path, headers=headers)
 
 @app.get("/api/models/{model_dir}/file/{file_path:path}")
-async def api_model_file_download(model_dir: str, file_path: str):
+def api_model_file_download(model_dir: str, file_path: str):
     """通用文件下载接口 — 解决 v2 页面中文路径编码问题"""
     import urllib.parse
     target = resolve_model_dir(model_dir)
@@ -5161,14 +5250,14 @@ async def api_model_file_download(model_dir: str, file_path: str):
 
 
 @app.get("/v2/files/{model_dir}")
-async def v2_model_page(model_dir: str):
+def v2_model_page(model_dir: str):
     """返回通用模型详情页模板，由前端 JS 动态加载 meta.json 渲染"""
     resolve_model_dir(model_dir)  # 校验目录合法性
     return FileResponse(BASE_DIR / "templates" / "model.html")
 
 
 @app.get("/api/v2/models/{model_dir}/meta")
-async def api_v2_model_meta(model_dir: str):
+def api_v2_model_meta(model_dir: str):
     """返回模型目录下的 meta.json"""
     target = resolve_model_dir(model_dir)
     meta_path = target / "meta.json"

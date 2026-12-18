@@ -273,12 +273,19 @@ docker-compose up -d
 行为说明：
 - 首次启用会把全部收藏纳入待补队列分批补存，本地已归档的自动跳过；之后按轮询间隔（默认 6 小时）同步新增收藏，新收藏优先于补存队列；
 - 限速：每日归档上限默认 60 个、模型间隔默认 120 秒，均可在面板调整；状态保存在 `config/favorites_sync_state.json`，重启后断点续跑；
+- 归档时间窗口：定时轮询照常检查新收藏并入队，但实际归档默认只在凌晨 2-8 点窗口内执行（面板可改起止小时，起止相同表示全天不限，支持跨午夜如 23-5；后台会在窗口开始时刻唤醒开跑，归档中跨出窗口则当前模型完成后停下）；点「立即同步」绕过窗口立即归档；
 - 单个模型失败会自动重试，累计失败 3 次后标记失败不再自动重试，可在面板点「重置失败」恢复；
 - 疑似 Cookie 失效或触发验证时会立即暂停并发送通知，更新 Cookie 后点「立即同步」即可恢复；
 - 取消收藏不会删除本地已归档模型，本地归档只增不删；
 - 每轮同步有新增/成功/失败时发送汇总通知（复用 Telegram / 飞书通知配置），无变化不打扰。
 
-对应配置写入 `config.json` 的 `favorites_sync` 字段：`enabled`、`poll_interval_hours`、`daily_cap`、`min_interval_seconds`、`platform`（目前仅 `cn`）。
+对应配置写入 `config.json` 的 `favorites_sync` 字段：`enabled`、`poll_interval_hours`、`daily_cap`、`min_interval_seconds`、`archive_window_start_hour`（默认 2）、`archive_window_end_hour`（默认 8）、`platform`（目前仅 `cn`）。旧配置没有窗口字段时自动按默认 2-8 生效。
+
+### 前端加载优化（v5.8.4）
+- 画廊封面/头像、详情页轮播与配图走 `/api/thumb/{model_dir}/{path}?w=` 缩略图（JPEG，落盘缓存于数据目录 `.thumbs/`，按源文件 mtime/大小失效；需 Pillow，缺失或生成失败自动回退原图，灯箱仍看原图）；
+- 图片与带版本号的静态资源返回长缓存 `Cache-Control: immutable`（保留 ETag 条件请求），API JSON 启用 gzip；
+- `/api/gallery` 只下发卡片字段（不再带 summary 全文），支持 `?limit=&offset=` 分页（不带参数仍返回数组，兼容旧前端）；画廊前端增量渲染（20/批无限滚动）不变；
+- 接口端点改为同步 def 由线程池执行，归档下载进行时不再阻塞事件循环。
 
 ### 国内 / 国际平台 Cookie
 `cookie.json` 当前按平台分组：

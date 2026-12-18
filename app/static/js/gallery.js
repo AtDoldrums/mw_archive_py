@@ -66,6 +66,11 @@ function modelFileUrl(modelDir, relPath) {
   return `/files/${encodeURIComponent(String(modelDir || ""))}/${String(relPath || "").split("/").map((part) => encodeURIComponent(part)).join("/")}`;
 }
 
+function modelThumbUrl(modelDir, relPath, width) {
+  const encoded = String(relPath || "").split("/").map((part) => encodeURIComponent(part)).join("/");
+  return `/api/thumb/${encodeURIComponent(String(modelDir || ""))}/${encoded}?w=${width || 640}`;
+}
+
 function isMobileViewport() {
   return typeof window !== "undefined"
     && typeof window.matchMedia === "function"
@@ -856,8 +861,11 @@ function renderGrid(append = false) {
     });
 
     const cover = document.createElement("img");
-    cover.src = modelFileUrl(m.dir, `images/${m.cover || "design_01.png"}`);
+    cover.src = modelThumbUrl(m.dir, `images/${m.cover || "design_01.png"}`, 640);
     cover.loading = "lazy";
+    cover.decoding = "async";
+    cover.width = 640;
+    cover.height = 480;
     cover.alt = m.title || m.baseName || "模型封面";
     cover.onerror = () => { cover.src = "/static/imgs/fav.png"; };
     coverWrap.appendChild(cover);
@@ -898,7 +906,9 @@ function renderGrid(append = false) {
     authorWrap.className = "author";
     if (m.author?.avatarRelPath) {
       const avatar = document.createElement("img");
-      avatar.src = modelFileUrl(m.dir, m.author.avatarRelPath);
+      avatar.src = modelThumbUrl(m.dir, m.author.avatarRelPath, 96);
+      avatar.loading = "lazy";
+      avatar.decoding = "async";
       avatar.alt = m.author?.name || "User";
       authorWrap.appendChild(avatar);
     } else {
