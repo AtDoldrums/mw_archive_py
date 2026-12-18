@@ -5,7 +5,7 @@
 一个面向本地模型管理的工具，支持模型归档、本地 3MF 解析导入、模型库浏览与维护。
 
 ## 当前版本
-- `v5.8.0`
+- `v5.8.1`（fork 维护版，基于上游 v5.8.0）
 - 更新说明见 [doc/logs/v5.8.0_update_log.md](doc/logs/v5.8.0_update_log.md)
 - 本次重点：
   - 新增移动端 H5 页面，并接入主程序 `/h5` 路径直接访问；
@@ -262,6 +262,24 @@ docker-compose up -d
 - 配置页会显示最近一次整理记录、耗时和最近报告路径
 - Docker 部署时建议把宿主机目录映射到 `app/organize`
 
+### 收藏夹自动同步（国内站，v5.8.1 新增）
+把 makerworld.com.cn 收藏的模型自动归档到本地，避免模型下架后丢失。入口在配置页「配置信息」中的「收藏夹自动同步（国内站）」面板，默认关闭。
+
+使用步骤：
+1. 先在配置页保存国内站（cn）Cookie；
+2. 点「探测收藏接口」确认能拉到收藏数量（探测只读取收藏列表，不归档；收藏接口为非官方接口，可能随站点调整变化，探测结果会显示命中的接口与数量）；
+3. 探测成功后再打开「启用自动同步」并保存。
+
+行为说明：
+- 首次启用会把全部收藏纳入待补队列分批补存，本地已归档的自动跳过；之后按轮询间隔（默认 6 小时）同步新增收藏，新收藏优先于补存队列；
+- 限速：每日归档上限默认 60 个、模型间隔默认 120 秒，均可在面板调整；状态保存在 `config/favorites_sync_state.json`，重启后断点续跑；
+- 单个模型失败会自动重试，累计失败 3 次后标记失败不再自动重试，可在面板点「重置失败」恢复；
+- 疑似 Cookie 失效或触发验证时会立即暂停并发送通知，更新 Cookie 后点「立即同步」即可恢复；
+- 取消收藏不会删除本地已归档模型，本地归档只增不删；
+- 每轮同步有新增/成功/失败时发送汇总通知（复用 Telegram / 飞书通知配置），无变化不打扰。
+
+对应配置写入 `config.json` 的 `favorites_sync` 字段：`enabled`、`poll_interval_hours`、`daily_cap`、`min_interval_seconds`、`platform`（目前仅 `cn`）。
+
 ### 国内 / 国际平台 Cookie
 `cookie.json` 当前按平台分组：
 
@@ -347,3 +365,5 @@ Chrome 插件：
 
 ## License
 本项目采用 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) 开源协议。
+
+本仓库为上游项目 [sonicmingit/mw_archive_py](https://github.com/sonicmingit/mw_archive_py) 的 fork 维护版，保留上游出处与署名；上游 README 声明采用 Apache License 2.0 但仓库未附 LICENSE 文件，本 fork 已补入官方 LICENSE 文本（见仓库根目录 `LICENSE`）。

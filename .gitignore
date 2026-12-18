@@ -26,7 +26,8 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-tests/
+tests/*
+!tests/test_favorites_sync.py
 
 # Virtual environments
 .venv

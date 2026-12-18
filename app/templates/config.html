@@ -122,6 +122,64 @@
             <i class="fas fa-save"></i> 保存路径配置
           </button>
         </div>
+
+        <div class="form-section">
+          <h3>收藏夹自动同步（国内站）</h3>
+          <p class="description">自动把 makerworld.com.cn 收藏的模型归档到本地防下架。首次启用会把全部收藏分批补存，之后定时同步新增；取消收藏不会删除本地已归档模型。</p>
+
+          <div class="info-box">
+            <i class="fas fa-info-circle"></i>
+            <div class="info-box-content">
+              <div class="info-box-title">启用前先探测</div>
+              <div class="info-box-text">
+                收藏接口为非官方接口，启用前请先保存国内站 Cookie，再点「探测收藏接口」确认能拉到收藏数量；探测只读取列表，不会归档。
+              </div>
+            </div>
+          </div>
+
+          <div class="tg-toggle-row">
+            <span class="tg-toggle-title">启用自动同步</span>
+            <label class="tg-switch" for="favSyncEnable">
+              <input type="checkbox" id="favSyncEnable">
+              <span class="tg-slider"></span>
+            </label>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label class="form-label">轮询间隔（小时）</label>
+              <input type="number" id="favSyncPollHours" class="form-input" min="1" max="168" step="1" value="6">
+            </div>
+            <div class="form-group">
+              <label class="form-label">每日归档上限（个）</label>
+              <input type="number" id="favSyncDailyCap" class="form-input" min="1" max="500" step="1" value="60">
+            </div>
+            <div class="form-group">
+              <label class="form-label">模型间隔（秒）</label>
+              <input type="number" id="favSyncMinInterval" class="form-input" min="0" max="3600" step="10" value="120">
+            </div>
+          </div>
+
+          <div class="text-muted text-small mt-sm" id="favSyncCounts">收藏总数: - / 已存: - / 待补: - / 失败: -</div>
+          <div class="text-muted text-small mt-sm" id="favSyncLastPoll">上次同步: -</div>
+          <div class="text-muted text-small mt-sm" id="favSyncProbeInfo">探测信息: -</div>
+          <div class="text-muted text-small mt-sm" id="favSyncLastError"></div>
+
+          <div class="table-actions mt-lg">
+            <button class="btn btn-primary" type="button" onclick="saveFavoritesSyncConfig()">
+              <i class="fas fa-save"></i> 保存配置
+            </button>
+            <button class="btn btn-secondary" type="button" onclick="probeFavoritesSync()">
+              <i class="fas fa-satellite-dish"></i> 探测收藏接口
+            </button>
+            <button class="btn btn-secondary" type="button" onclick="runFavoritesSyncNow()">
+              <i class="fas fa-play"></i> 立即同步
+            </button>
+            <button class="btn btn-outline" type="button" onclick="resetFavoritesSyncFailed()">
+              <i class="fas fa-redo"></i> 重置失败
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Tab Content: Archive -->
@@ -753,6 +811,7 @@
       await loadNotifyConfig();
       await loadLocalBatchConfig();
       await loadLocal3mfOrganizerConfig();
+      await loadFavoritesSyncStatus();
     }
 
     async function saveFolderOpenConfig() {
@@ -823,6 +882,97 @@
         appendLog('通知配置保存失败: ' + err);
         alert('通知配置保存失败');
       }
+    }
+
+
+    function renderFavoritesSyncStatus(data) {
+      const cfg = (data && data.config) || {};
+      const counts = (data && data.counts) || {};
+      document.getElementById('favSyncEnable').checked = !!cfg.enabled;
+      document.getElementById('favSyncPollHours').value = cfg.poll_interval_hours || 6;
+      document.getElementById('favSyncDailyCap').value = cfg.daily_cap || 60;
+      document.getElementById('favSyncMinInterval').value = cfg.min_interval_seconds ?? 120;
+      const saved = Number(counts.archived || 0) + Number(counts.existing || 0);
+      document.getElementById('favSyncCounts').textContent =
+        `收藏总数: ${counts.favorites_total ?? '-'} / 已存: ${saved} / 待补: ${counts.pending ?? '-'} / 失败: ${counts.failed ?? '-'}` +
+        (data && data.running ? '（同步进行中）' : '');
+      document.getElementById('favSyncLastPoll').textContent =
+        '上次同步: ' + (data && data.last_poll_at ? formatDateTimeText(data.last_poll_at) : '-');
+      const probe = (data && data.last_probe) || {};
+      document.getElementById('favSyncProbeInfo').textContent = probe && probe.url
+        ? `探测信息: ${probe.endpoint || ''} ${probe.url}，收藏 ${probe.count ?? '-'} 个`
+        : '探测信息: -';
+      const paused = (data && data.paused_reason) || '';
+      const lastError = (data && data.last_error) || '';
+      document.getElementById('favSyncLastError').textContent =
+        [paused ? `已暂停（${paused}），处理后点「立即同步」恢复` : '', lastError ? `最近错误: ${lastError}` : '']
+          .filter(Boolean).join('；');
+    }
+
+    async function loadFavoritesSyncStatus() {
+      const res = await fetch('/api/favorites-sync/status');
+      if (!res.ok) return;
+      renderFavoritesSyncStatus(await res.json());
+    }
+
+    async function saveFavoritesSyncConfig() {
+      const payload = {
+        favorites_sync: {
+          enabled: !!document.getElementById('favSyncEnable').checked,
+          poll_interval_hours: Number(document.getElementById('favSyncPollHours').value || 6),
+          daily_cap: Number(document.getElementById('favSyncDailyCap').value || 60),
+          min_interval_seconds: Number(document.getElementById('favSyncMinInterval').value || 120),
+          platform: 'cn'
+        }
+      };
+      appendLog('保存收藏夹同步配置...');
+      const res = await fetch('/api/favorites-sync/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        appendLog('收藏夹同步配置已保存');
+        renderFavoritesSyncStatus(await res.json());
+        alert('收藏夹同步配置已保存');
+      } else {
+        const err = await res.text();
+        appendLog('保存收藏夹同步配置失败: ' + err);
+        alert('保存失败: ' + err);
+      }
+    }
+
+    async function probeFavoritesSync() {
+      appendLog('探测收藏接口（只读，不归档）...');
+      const res = await fetch('/api/favorites-sync/probe', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (data.ok) {
+        appendLog(`探测成功：收藏 ${data.count} 个`);
+        alert(`探测成功：共 ${data.count} 个收藏。可以启用自动同步了。`);
+      } else {
+        appendLog('探测失败: ' + (data.error || res.status));
+        alert('探测失败: ' + (data.error || '未知错误'));
+      }
+      await loadFavoritesSyncStatus();
+    }
+
+    async function runFavoritesSyncNow() {
+      const res = await fetch('/api/favorites-sync/run-now', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (data.started) {
+        appendLog('收藏夹同步已在后台开始');
+        alert('已开始后台同步，进度看本面板计数与通知。');
+      } else {
+        alert('同步未启动: ' + (data.skipped || '未知原因'));
+      }
+      await loadFavoritesSyncStatus();
+    }
+
+    async function resetFavoritesSyncFailed() {
+      const res = await fetch('/api/favorites-sync/reset-failed', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      appendLog(`已重置失败条目: ${data.reset ?? 0}`);
+      renderFavoritesSyncStatus(data);
     }
 
     async function loadLocalBatchConfig() {

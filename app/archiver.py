@@ -223,7 +223,8 @@ def fetch_html_with_curl(url: str, raw_cookie: str) -> str:
         "User-Agent: Mozilla/5.0 (MW-Fetcher-curl)",
         url,
     ]
-    log("尝试 curl 获取页面:", " ".join(cmd))
+    # 只记录目标 URL，命令中含 Cookie 头，绝不打日志
+    log("尝试 curl 获取页面:", url)
     result = subprocess.run(cmd, capture_output=True, text=False)
     if result.returncode != 0:
         err_msg = result.stderr.decode(errors="ignore") if result.stderr else ""
@@ -2008,8 +2009,15 @@ def archive_model(
 
     fetch_url = url.split("#", 1)[0]
     log(logger, "获取页面:", fetch_url)
-    log(logger, "请求头:", sess.headers)
-    log(logger, "请求 Cookie 头(前 300 字符):", raw_cookie_header[:300])
+    # 只记录请求头名称与 Cookie 字段名/长度，绝不记录 cookie/token 值
+    log(logger, "请求头名称:", sorted(sess.headers.keys()))
+    log(
+        logger,
+        "Cookie 字段:",
+        sorted(parsed_cookies.keys()),
+        "总长度:",
+        len(raw_cookie_header),
+    )
 
     # 优先用 requests 拉取页面，失败再回退 curl
     html_text = fetch_html_with_requests(sess, fetch_url, raw_cookie_header)

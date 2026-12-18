@@ -1,0 +1,1044 @@
+"""MakerWorld 国内站收藏夹自动同步归档。
+
+设计要点：
+- 独立模块，不 import server，全部依赖通过回调注入，避免循环依赖。
+- 收藏接口为社区逆向的非官方接口，响应形状未知：防御式解析 + 探测信息
+  （probe_info）记录命中的 URL、HTTP 状态与响应形状摘要，便于先探测验证
+  再启用。probe_info 与日志绝不包含 cookie/token 值。
+- 首次轮询把全部收藏纳入待补队列（分批低频、每日上限、断点续跑）；
+  之后新出现的收藏优先级高于首次补存队列。
+- 取消收藏只会让模型不再出现在收藏列表中，本地归档与状态记录永不删除。
+- 疑似 Cookie 失效/触发验证时立即暂停本轮并通知，等待人工处理后
+  resume / run-now，不会拿失效 Cookie 反复撞接口。
+"""
+
+import json
+import os
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import requests
+
+DEFAULT_FAVORITES_SYNC_CONFIG = {
+    "enabled": False,
+    "poll_interval_hours": 6,
+    "daily_cap": 60,
+    "min_interval_seconds": 120,
+    "platform": "cn",
+}
+
+# 国内站 API base 候选（与 archiver.fetch_design_from_api 的候选风格一致：
+# api.bambulab.cn 直连 /v1/...，makerworld.com.cn 经 /api 或 /makerworld/api 前缀）
+CN_API_BASE_CANDIDATES = [
+    "https://api.bambulab.cn",
+    "https://makerworld.com.cn/api",
+    "https://makerworld.com.cn/makerworld/api",
+]
+
+LISTLITE_PATH = "/v1/design-service/my/favorites/listlite"
+PROFILE_PATHS = [
+    "/v1/design-user-service/my/profile",
+    "/v1/user-service/my/profile",
+]
+FAVORITES_DESIGNS_PATH = "/v1/design-service/favorites/designs/{user_id}"
+
+MODEL_URL_TEMPLATE = "https://makerworld.com.cn/zh/models/{design_id}"
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+MAX_ATTEMPTS = 3
+_PAGE_LIMIT = 100
+_MAX_PAGES = 50
+
+_AUTH_ERROR_KEYWORDS = (
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "cookie",
+    "challenge",
+    "cloudflare",
+    "cf_clearance",
+    "验证",
+    "登录失效",
+    "未登录",
+)
+
+_COLLECTION_HINT_KEYS = {
+    "designcount",
+    "modelcount",
+    "itemcount",
+    "designscount",
+    "design_count",
+    "model_count",
+    "item_count",
+}
+
+
+class FavoritesSyncError(RuntimeError):
+    """收藏接口拉取失败。auth_suspected 表示疑似 Cookie 失效/需验证。"""
+
+    def __init__(self, message: str, auth_suspected: bool = False, probe_info: Optional[dict] = None):
+        super().__init__(message)
+        self.auth_suspected = auth_suspected
+        self.probe_info = probe_info or {}
+
+
+def normalize_favorites_sync_config(raw) -> dict:
+    cfg = dict(DEFAULT_FAVORITES_SYNC_CONFIG)
+    if isinstance(raw, dict):
+        cfg.update({k: raw[k] for k in cfg if k in raw})
+    cfg["enabled"] = bool(cfg.get("enabled"))
+    try:
+        cfg["poll_interval_hours"] = float(cfg.get("poll_interval_hours") or 6)
+    except (TypeError, ValueError):
+        cfg["poll_interval_hours"] = 6.0
+    cfg["poll_interval_hours"] = min(max(cfg["poll_interval_hours"], 0.25), 168.0)
+    try:
+        cfg["daily_cap"] = int(cfg.get("daily_cap") or 60)
+    except (TypeError, ValueError):
+        cfg["daily_cap"] = 60
+    cfg["daily_cap"] = min(max(cfg["daily_cap"], 1), 500)
+    try:
+        cfg["min_interval_seconds"] = int(cfg.get("min_interval_seconds"))
+    except (TypeError, ValueError):
+        cfg["min_interval_seconds"] = 120
+    cfg["min_interval_seconds"] = min(max(cfg["min_interval_seconds"], 0), 3600)
+    # 目前仅支持国内站
+    cfg["platform"] = "cn"
+    return cfg
+
+
+def _parse_cookies(cookie_str: str) -> Dict[str, str]:
+    text = (cookie_str or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    cookies = {}
+    for part in text.split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            cookies[key.strip()] = value.strip()
+    return cookies
+
+
+def _extract_auth_token(raw_cookie: str) -> str:
+    cookies = _parse_cookies(raw_cookie or "")
+    return (
+        cookies.get("token")
+        or cookies.get("access_token")
+        or cookies.get("accessToken")
+        or ""
+    )
+
+
+def _sanitize_error(text, cookie: str = "") -> str:
+    out = str(text or "").strip()
+    if cookie:
+        out = out.replace(cookie, "[cookie]")
+        token = _extract_auth_token(cookie)
+        if token:
+            out = out.replace(token, "[token]")
+    return out[:300]
+
+
+def is_auth_error_text(text) -> bool:
+    lowered = str(text or "").lower()
+    return any(keyword in lowered for keyword in _AUTH_ERROR_KEYWORDS)
+
+
+def _coerce_id(value) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    if isinstance(value, float):
+        return str(int(value)) if value > 0 and value == int(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text.isdigit() and int(text) > 0 else None
+    return None
+
+
+def _entry_design_id(entry) -> Optional[str]:
+    direct = _coerce_id(entry)
+    if direct:
+        return direct
+    if not isinstance(entry, dict):
+        return None
+    for key in ("designId", "design_id", "id"):
+        found = _coerce_id(entry.get(key))
+        if found:
+            return found
+    for key in ("design", "model", "item"):
+        nested = entry.get(key)
+        if isinstance(nested, dict):
+            found = _entry_design_id(nested)
+            if found:
+                return found
+    return None
+
+
+def _looks_like_collection(entry) -> bool:
+    """收藏夹（collection）条目而非模型条目的启发式判断。
+
+    收藏夹通常带 designCount/modelCount 之类计数，或 type 标明 collection。
+    误把收藏夹 ID 当模型 ID 归档是危险的，宁可判定为收藏夹跳过并在
+    探测信息里标明，等待人工确认接口形状。
+    """
+    if not isinstance(entry, dict):
+        return False
+    keys = {str(k).lower() for k in entry.keys()}
+    if keys & _COLLECTION_HINT_KEYS:
+        # 同时带 designId 的条目更像模型，计数键可能是模型自身统计
+        if not (_coerce_id(entry.get("designId")) or _coerce_id(entry.get("design_id"))):
+            return True
+    type_text = str(entry.get("type") or entry.get("kind") or "").lower()
+    if "collection" in type_text:
+        return True
+    return False
+
+
+_LIST_CONTAINER_KEYS = (
+    "hits",
+    "items",
+    "list",
+    "favorites",
+    "designs",
+    "records",
+    "data",
+    "result",
+    "content",
+)
+_TOTAL_KEYS = ("total", "totalCount", "total_count", "count", "totalElements")
+
+
+def summarize_shape(payload) -> dict:
+    """响应形状摘要：只记类型/键名/字段名，绝不记值。"""
+    if isinstance(payload, list):
+        entry_keys = set()
+        for entry in payload[:20]:
+            if isinstance(entry, dict):
+                entry_keys.update(str(k) for k in entry.keys())
+        return {
+            "top_type": "list",
+            "length": len(payload),
+            "entry_keys": sorted(entry_keys)[:40],
+        }
+    if isinstance(payload, dict):
+        summary = {
+            "top_type": "dict",
+            "keys": sorted(str(k) for k in payload.keys())[:40],
+        }
+        for key in _TOTAL_KEYS:
+            if isinstance(payload.get(key), (int, float)):
+                summary["total"] = int(payload[key])
+                break
+        for key in _LIST_CONTAINER_KEYS:
+            value = payload.get(key)
+            if isinstance(value, list):
+                summary["list_key"] = key
+                summary["length"] = len(value)
+                entry_keys = set()
+                for entry in value[:20]:
+                    if isinstance(entry, dict):
+                        entry_keys.update(str(k) for k in entry.keys())
+                summary["entry_keys"] = sorted(entry_keys)[:40]
+                break
+            if isinstance(value, dict):
+                summary["nested_key"] = key
+                summary["nested"] = summarize_shape(value)
+                break
+        return summary
+    return {"top_type": type(payload).__name__}
+
+
+def extract_favorite_ids(payload) -> Tuple[List[str], dict]:
+    """从未知形状的收藏接口响应里提取 design ID 列表。
+
+    返回 (ids, info)。info 含 recognized（形状是否可识别）、
+    looks_like_collections、collection_like_count、shape 摘要、total。
+    收藏夹形条目不会被当作模型 ID 返回。
+    """
+    info = {
+        "recognized": False,
+        "looks_like_collections": False,
+        "collection_like_count": 0,
+        "shape": summarize_shape(payload),
+    }
+    total = info["shape"].get("total")
+    if total is None and isinstance(info["shape"].get("nested"), dict):
+        total = info["shape"]["nested"].get("total")
+    info["total"] = total
+
+    entries = None
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        for key in _LIST_CONTAINER_KEYS:
+            value = payload.get(key)
+            if isinstance(value, list):
+                entries = value
+                break
+            if isinstance(value, dict):
+                nested_ids, nested_info = extract_favorite_ids(value)
+                if nested_info.get("recognized"):
+                    info.update(
+                        recognized=True,
+                        looks_like_collections=nested_info["looks_like_collections"],
+                        collection_like_count=nested_info["collection_like_count"],
+                    )
+                    if info["total"] is None:
+                        info["total"] = nested_info.get("total")
+                    return nested_ids, info
+        if entries is None and _entry_design_id(payload):
+            entries = [payload]
+
+    if entries is None:
+        return [], info
+
+    info["recognized"] = True
+    ids: List[str] = []
+    seen = set()
+    collection_like = 0
+    for entry in entries:
+        if _looks_like_collection(entry):
+            collection_like += 1
+            continue
+        design_id = _entry_design_id(entry)
+        if design_id and design_id not in seen:
+            seen.add(design_id)
+            ids.append(design_id)
+    info["collection_like_count"] = collection_like
+    info["looks_like_collections"] = bool(entries) and collection_like == len(entries)
+    return ids, info
+
+
+def _extract_user_id(payload) -> Optional[str]:
+    if isinstance(payload, dict):
+        for key in ("userId", "user_id", "uid", "id"):
+            found = _coerce_id(payload.get(key))
+            if found:
+                return found
+        for key in ("data", "user", "profile", "result"):
+            nested = payload.get(key)
+            if isinstance(nested, dict):
+                found = _extract_user_id(nested)
+                if found:
+                    return found
+    return None
+
+
+def _build_headers(cookie: str) -> dict:
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://makerworld.com.cn/",
+        "User-Agent": BROWSER_UA,
+        "Cookie": cookie,
+    }
+    token = _extract_auth_token(cookie)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_favorite_ids(
+    cookie: str,
+    session=None,
+    timeout: int = 20,
+    bases: Optional[List[str]] = None,
+) -> Tuple[List[str], dict]:
+    """拉取收藏 design ID 列表，依次尝试 base×路径组合，成功即停。
+
+    返回 (ids, probe_info)。全部失败时抛 FavoritesSyncError，
+    其 probe_info 含每次尝试的 URL/状态/形状摘要（不含 cookie/token）。
+    """
+    cookie = (cookie or "").strip()
+    if not cookie:
+        raise FavoritesSyncError("未配置国内站 Cookie，请先在控制台保存 cn Cookie")
+    sess = session or requests.Session()
+    headers = _build_headers(cookie)
+    base_list = [b.rstrip("/") for b in (bases or CN_API_BASE_CANDIDATES)]
+    attempts: List[dict] = []
+    saw_auth_status = False
+
+    def _get(url: str):
+        nonlocal saw_auth_status
+        try:
+            resp = sess.get(url, headers=headers, timeout=timeout)
+        except Exception as exc:  # 网络层失败，记录后试下一个候选
+            attempts.append({"url": url, "error": _sanitize_error(exc, cookie)})
+            return None, None
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status in (401, 403):
+            saw_auth_status = True
+        payload = None
+        if status == 200:
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+        return status, payload
+
+    # 1) listlite：轻量收藏 ID 列表
+    for base in base_list:
+        url = f"{base}{LISTLITE_PATH}"
+        status, payload = _get(url)
+        if status is None:
+            continue
+        if status != 200 or payload is None:
+            attempts.append({"url": url, "status": status})
+            continue
+        ids, info = extract_favorite_ids(payload)
+        attempt = {
+            "url": url,
+            "status": status,
+            "shape": info["shape"],
+            "parsed_count": len(ids),
+            "looks_like_collections": info["looks_like_collections"],
+        }
+        attempts.append(attempt)
+        if info["recognized"] and not info["looks_like_collections"]:
+            probe = {
+                "ok": True,
+                "endpoint": "listlite",
+                "url": url,
+                "status": status,
+                "count": len(ids),
+                "total": info.get("total"),
+                "shape": info["shape"],
+                "attempts": attempts,
+            }
+            return ids, probe
+
+    # 2) profile 取 userId 后分页拉收藏模型列表
+    for base in base_list:
+        user_id = None
+        for profile_path in PROFILE_PATHS:
+            url = f"{base}{profile_path}"
+            status, payload = _get(url)
+            if status is None:
+                continue
+            attempts.append(
+                {
+                    "url": url,
+                    "status": status,
+                    "shape": summarize_shape(payload) if payload is not None else None,
+                }
+            )
+            if status == 200 and payload is not None:
+                user_id = _extract_user_id(payload)
+                if user_id:
+                    break
+        if not user_id:
+            continue
+
+        ids: List[str] = []
+        seen = set()
+        total = None
+        page_ok = False
+        last_shape = None
+        for page in range(_MAX_PAGES):
+            offset = page * _PAGE_LIMIT
+            url = (
+                f"{base}{FAVORITES_DESIGNS_PATH.format(user_id=user_id)}"
+                f"?offset={offset}&limit={_PAGE_LIMIT}"
+            )
+            status, payload = _get(url)
+            if status is None:
+                break
+            if status != 200 or payload is None:
+                attempts.append({"url": url, "status": status})
+                break
+            page_ids, info = extract_favorite_ids(payload)
+            last_shape = info["shape"]
+            attempts.append(
+                {
+                    "url": url,
+                    "status": status,
+                    "shape": info["shape"],
+                    "parsed_count": len(page_ids),
+                    "looks_like_collections": info["looks_like_collections"],
+                }
+            )
+            if not info["recognized"] or info["looks_like_collections"]:
+                break
+            page_ok = True
+            if info.get("total") is not None:
+                total = info["total"]
+            new_on_page = 0
+            for design_id in page_ids:
+                if design_id not in seen:
+                    seen.add(design_id)
+                    ids.append(design_id)
+                    new_on_page += 1
+            if total is not None and len(ids) >= total:
+                break
+            if new_on_page == 0 or len(page_ids) < _PAGE_LIMIT:
+                break
+        if page_ok:
+            probe = {
+                "ok": True,
+                "endpoint": "favorites/designs",
+                "url": f"{base}{FAVORITES_DESIGNS_PATH.format(user_id=user_id)}",
+                "status": 200,
+                "count": len(ids),
+                "total": total,
+                "shape": last_shape,
+                "attempts": attempts,
+            }
+            return ids, probe
+
+    probe = {"ok": False, "attempts": attempts}
+    if saw_auth_status:
+        raise FavoritesSyncError(
+            "收藏接口返回 401/403，疑似 Cookie 失效或触发验证，请更新国内站 Cookie 后重试",
+            auth_suspected=True,
+            probe_info=probe,
+        )
+    raise FavoritesSyncError(
+        "收藏接口探测失败：所有候选地址均未返回可识别的收藏列表（详见探测信息）",
+        probe_info=probe,
+    )
+
+
+def scan_local_archived_ids(download_dir) -> set:
+    """扫描 download_dir/*/meta.json 的 id 字段，坏文件容错跳过。"""
+    ids = set()
+    root = Path(download_dir) if download_dir else None
+    if root is None or not root.is_dir():
+        return ids
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return ids
+    for child in children:
+        meta_path = child / "meta.json"
+        try:
+            if not meta_path.is_file():
+                continue
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            design_id = _coerce_id(data.get("id"))
+            if design_id:
+                ids.add(design_id)
+    return ids
+
+
+def _empty_state() -> dict:
+    return {
+        "items": {},
+        "last_poll_at": "",
+        "last_error": "",
+        "daily": {"date": "", "count": 0},
+        "initial_poll_done": False,
+        "paused_reason": "",
+        "last_favorites_count": 0,
+        "last_probe": {},
+        "backfill_completed_notified": False,
+    }
+
+
+class FavoritesSyncService:
+    """收藏夹同步服务。回调注入：
+
+    - cookie_getter() -> str：返回国内站 cookie 串，无可用时返回 "" 或抛错
+    - archive_fn(url) -> dict：执行单个模型归档（内部串行/cookie failover）
+    - notify_fn(title, detail)：发送提醒
+    - config_getter() -> dict：favorites_sync 配置（原始 dict 即可，内部归一化）
+    - download_dir_getter() -> str/Path：本地模型库目录
+    - state_path：状态文件路径（config/favorites_sync_state.json）
+    - fetch_fn(cookie) -> (ids, probe)：可注入以便测试，默认 fetch_favorite_ids
+    """
+
+    def __init__(
+        self,
+        cookie_getter: Callable[[], str],
+        archive_fn: Callable[[str], dict],
+        notify_fn: Callable[[str, str], None],
+        logger,
+        config_getter: Callable[[], dict],
+        download_dir_getter: Callable[[], object],
+        state_path,
+        fetch_fn: Optional[Callable[[str], Tuple[List[str], dict]]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        now_fn: Callable[[], datetime] = datetime.now,
+        initial_delay_seconds: float = 180,
+    ):
+        self._cookie_getter = cookie_getter
+        self._archive_fn = archive_fn
+        self._notify_fn = notify_fn
+        self._logger = logger
+        self._config_getter = config_getter
+        self._download_dir_getter = download_dir_getter
+        self._state_path = Path(state_path)
+        self._fetch_fn = fetch_fn or (lambda cookie: fetch_favorite_ids(cookie))
+        self._sleep_fn = sleep_fn
+        self._now_fn = now_fn
+        self._initial_delay_seconds = max(float(initial_delay_seconds or 0), 0)
+
+        self._state_lock = threading.RLock()
+        self._run_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._running_round = False
+        self._state = self._load_state()
+
+    # ---------- 配置 / 状态 ----------
+
+    def config(self) -> dict:
+        try:
+            raw = self._config_getter() or {}
+        except Exception:
+            raw = {}
+        return normalize_favorites_sync_config(raw)
+
+    def _load_state(self) -> dict:
+        state = _empty_state()
+        try:
+            if self._state_path.is_file():
+                data = json.loads(self._state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for key in state:
+                        if key in data:
+                            state[key] = data[key]
+        except Exception as exc:
+            self._log("warning", "收藏同步状态文件读取失败，使用空状态: %s", exc)
+        if not isinstance(state.get("items"), dict):
+            state["items"] = {}
+        if not isinstance(state.get("daily"), dict):
+            state["daily"] = {"date": "", "count": 0}
+        return state
+
+    def _save_state_locked(self):
+        """原子写状态文件：临时文件 + os.replace。调用方须持有 _state_lock。"""
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._state_path.with_name(
+            f"{self._state_path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+        )
+        tmp_path.write_text(
+            json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp_path, self._state_path)
+
+    def _log(self, level: str, msg: str, *args):
+        logger = self._logger
+        if logger is None:
+            return
+        fn = getattr(logger, level, None) or getattr(logger, "info", None)
+        if fn:
+            try:
+                fn(msg, *args)
+            except Exception:
+                pass
+
+    def _notify(self, title: str, detail: str):
+        try:
+            self._notify_fn(title, detail)
+        except Exception as exc:
+            self._log("warning", "收藏同步通知发送失败: %s", exc)
+
+    def _now_iso(self) -> str:
+        return self._now_fn().isoformat(timespec="seconds")
+
+    def _counts_locked(self) -> dict:
+        counts = {"archived": 0, "existing": 0, "pending": 0, "failed": 0}
+        for item in self._state["items"].values():
+            status = str((item or {}).get("status") or "")
+            if status in counts:
+                counts[status] += 1
+        counts["favorites_total"] = int(self._state.get("last_favorites_count") or 0) or len(
+            self._state["items"]
+        )
+        counts["known_items"] = len(self._state["items"])
+        return counts
+
+    def status(self) -> dict:
+        with self._state_lock:
+            counts = self._counts_locked()
+            return {
+                "config": self.config(),
+                "counts": counts,
+                "running": self._running_round,
+                "thread_alive": bool(self._thread and self._thread.is_alive()),
+                "last_poll_at": self._state.get("last_poll_at") or "",
+                "last_error": self._state.get("last_error") or "",
+                "paused_reason": self._state.get("paused_reason") or "",
+                "daily": dict(self._state.get("daily") or {}),
+                "initial_poll_done": bool(self._state.get("initial_poll_done")),
+                "last_probe": self._state.get("last_probe") or {},
+            }
+
+    # ---------- 探测 ----------
+
+    def probe(self) -> dict:
+        """只拉收藏列表验证接口，不归档、不改队列。"""
+        try:
+            cookie = (self._cookie_getter() or "").strip()
+        except Exception as exc:
+            return {"ok": False, "error": _sanitize_error(exc), "count": 0, "probe": {}}
+        if not cookie:
+            return {
+                "ok": False,
+                "error": "未配置国内站 Cookie，请先在控制台保存 cn Cookie 后再探测",
+                "count": 0,
+                "probe": {},
+            }
+        try:
+            ids, probe_info = self._fetch_fn(cookie)
+        except FavoritesSyncError as exc:
+            with self._state_lock:
+                self._state["last_probe"] = exc.probe_info or {}
+                self._state["last_error"] = _sanitize_error(exc, cookie)
+                self._save_state_locked()
+            return {
+                "ok": False,
+                "error": _sanitize_error(exc, cookie),
+                "auth_suspected": bool(exc.auth_suspected),
+                "count": 0,
+                "probe": exc.probe_info or {},
+            }
+        except Exception as exc:
+            return {"ok": False, "error": _sanitize_error(exc, cookie), "count": 0, "probe": {}}
+        with self._state_lock:
+            self._state["last_probe"] = probe_info
+            self._state["last_favorites_count"] = len(ids)
+            self._save_state_locked()
+        return {"ok": True, "count": len(ids), "probe": probe_info}
+
+    # ---------- 同步一轮 ----------
+
+    def run_once(self, reason: str = "scheduled") -> dict:
+        if not self._run_lock.acquire(blocking=False):
+            return {"ok": False, "skipped": "already_running"}
+        self._running_round = True
+        try:
+            return self._run_once_locked(reason)
+        finally:
+            self._running_round = False
+            self._run_lock.release()
+
+    def _run_once_locked(self, reason: str) -> dict:
+        cfg = self.config()
+        summary = {
+            "ok": True,
+            "reason": reason,
+            "favorites_total": 0,
+            "new_found": 0,
+            "archived": 0,
+            "failed": 0,
+            "pending_remaining": 0,
+            "skipped_daily_cap": 0,
+            "paused_reason": "",
+            "error": "",
+        }
+
+        with self._state_lock:
+            paused = str(self._state.get("paused_reason") or "")
+            if paused and reason == "scheduled":
+                summary.update(ok=False, skipped="paused", paused_reason=paused)
+                return summary
+            if paused and reason == "manual":
+                # 人工立即同步视为已处理暂停原因（如已更新 Cookie），清暂停重试
+                self._state["paused_reason"] = ""
+                self._save_state_locked()
+
+        try:
+            cookie = (self._cookie_getter() or "").strip()
+        except Exception as exc:
+            cookie = ""
+            summary["error"] = _sanitize_error(exc)
+        if not cookie:
+            error = summary["error"] or "未配置国内站 Cookie，请先在控制台保存 cn Cookie"
+            self._pause_with_notify("cookie_missing", error)
+            summary.update(ok=False, error=error, paused_reason="cookie_missing")
+            return summary
+
+        try:
+            favorite_ids, probe_info = self._fetch_fn(cookie)
+        except FavoritesSyncError as exc:
+            error = _sanitize_error(exc, cookie)
+            with self._state_lock:
+                self._state["last_probe"] = exc.probe_info or {}
+                self._state["last_error"] = error
+                self._save_state_locked()
+            if exc.auth_suspected:
+                self._pause_with_notify("auth_suspected", error)
+                summary["paused_reason"] = "auth_suspected"
+            summary.update(ok=False, error=error)
+            return summary
+        except Exception as exc:
+            error = _sanitize_error(exc, cookie)
+            with self._state_lock:
+                self._state["last_error"] = error
+                self._save_state_locked()
+            summary.update(ok=False, error=error)
+            return summary
+
+        summary["favorites_total"] = len(favorite_ids)
+        local_ids = scan_local_archived_ids(self._download_dir_getter())
+        now_iso = self._now_iso()
+
+        with self._state_lock:
+            state = self._state
+            state["last_poll_at"] = now_iso
+            state["last_probe"] = probe_info
+            state["last_favorites_count"] = len(favorite_ids)
+            state["last_error"] = ""
+            is_initial_poll = not state.get("initial_poll_done")
+            items = state["items"]
+            new_found = 0
+            for design_id in favorite_ids:
+                item = items.get(design_id)
+                if design_id in local_ids:
+                    if item is None:
+                        items[design_id] = {
+                            "status": "existing",
+                            "attempts": 0,
+                            "last_error": "",
+                            "first_seen_at": now_iso,
+                            "archived_at": "",
+                            "priority": 0,
+                        }
+                    elif item.get("status") in ("pending", "failed"):
+                        item["status"] = "existing"
+                        item["last_error"] = ""
+                    continue
+                if item is None:
+                    items[design_id] = {
+                        "status": "pending",
+                        "attempts": 0,
+                        "last_error": "",
+                        "first_seen_at": now_iso,
+                        "archived_at": "",
+                        # 首次轮询的存量收藏是补存队列；之后新出现的收藏优先
+                        "priority": 0 if is_initial_poll else 1,
+                    }
+                    new_found += 1
+                # 已知条目（archived/pending/failed/existing）保持原状态；
+                # 取消收藏的条目不在 favorite_ids 中出现，永不删除。
+            state["initial_poll_done"] = True
+            summary["new_found"] = new_found
+            had_pending_at_start = any(
+                (it or {}).get("status") == "pending" for it in items.values()
+            )
+            self._save_state_locked()
+
+        # 队列：新收藏（priority 高）优先，其次按首次发现时间
+        with self._state_lock:
+            queue = [
+                design_id
+                for design_id, item in self._state["items"].items()
+                if (item or {}).get("status") == "pending"
+            ]
+            queue.sort(
+                key=lambda did: (
+                    -int(self._state["items"][did].get("priority") or 0),
+                    str(self._state["items"][did].get("first_seen_at") or ""),
+                    did,
+                )
+            )
+
+        daily_cap = cfg["daily_cap"]
+        min_interval = cfg["min_interval_seconds"]
+        today = self._now_fn().strftime("%Y-%m-%d")
+        attempted_this_round = 0
+        auth_paused = False
+
+        for design_id in queue:
+            if self._stop_event.is_set():
+                break
+            with self._state_lock:
+                daily = self._state.setdefault("daily", {"date": "", "count": 0})
+                if daily.get("date") != today:
+                    daily["date"] = today
+                    daily["count"] = 0
+                if int(daily.get("count") or 0) >= daily_cap:
+                    summary["skipped_daily_cap"] = len(queue) - attempted_this_round
+                    break
+                item = self._state["items"].get(design_id)
+                if not item or item.get("status") != "pending":
+                    continue
+                daily["count"] = int(daily.get("count") or 0) + 1
+                self._save_state_locked()
+
+            if attempted_this_round > 0 and min_interval > 0:
+                self._sleep_fn(min_interval)
+            attempted_this_round += 1
+            url = MODEL_URL_TEMPLATE.format(design_id=design_id)
+            self._log("info", "收藏同步归档模型 %s", design_id)
+            try:
+                result = self._archive_fn(url) or {}
+                missing = result.get("missing_3mf") or []
+                if missing:
+                    raise RuntimeError(
+                        f"模型 {design_id} 归档存在 {len(missing)} 个 3MF 下载失败，"
+                        "疑似 Cookie 触发验证"
+                    )
+            except Exception as exc:
+                error = _sanitize_error(exc, cookie)
+                with self._state_lock:
+                    item = self._state["items"].get(design_id) or {}
+                    item["attempts"] = int(item.get("attempts") or 0) + 1
+                    item["last_error"] = error
+                    if item["attempts"] >= MAX_ATTEMPTS:
+                        item["status"] = "failed"
+                    self._state["items"][design_id] = item
+                    self._state["last_error"] = error
+                    self._save_state_locked()
+                summary["failed"] += 1
+                self._log("warning", "收藏同步归档失败 %s: %s", design_id, error)
+                if is_auth_error_text(error):
+                    self._pause_with_notify("auth_suspected", error)
+                    summary["paused_reason"] = "auth_suspected"
+                    auth_paused = True
+                    break
+                continue
+
+            with self._state_lock:
+                item = self._state["items"].get(design_id) or {}
+                item["status"] = "archived"
+                item["archived_at"] = self._now_iso()
+                item["last_error"] = ""
+                self._state["items"][design_id] = item
+                self._save_state_locked()
+            summary["archived"] += 1
+
+        with self._state_lock:
+            counts = self._counts_locked()
+            summary["pending_remaining"] = counts["pending"]
+            backfill_just_completed = (
+                had_pending_at_start
+                and counts["pending"] == 0
+                and not self._state.get("backfill_completed_notified")
+            )
+            if backfill_just_completed:
+                self._state["backfill_completed_notified"] = True
+                self._save_state_locked()
+            summary["counts"] = counts
+
+        changed = (
+            summary["new_found"] > 0
+            or summary["archived"] > 0
+            or summary["failed"] > 0
+            or backfill_just_completed
+        )
+        if changed and not auth_paused:
+            if backfill_just_completed and counts["failed"] == 0:
+                title = "收藏夹补存完成"
+            else:
+                title = "收藏夹同步完成一轮"
+            detail = (
+                f"收藏总数 {summary['favorites_total']}，本轮新增发现 {summary['new_found']}，"
+                f"归档成功 {summary['archived']}，失败 {summary['failed']}，"
+                f"剩余待补 {summary['pending_remaining']}，失败待处理 {counts['failed']}。"
+            )
+            if summary["skipped_daily_cap"]:
+                detail += f"已达每日上限 {daily_cap}，其余明日继续。"
+            self._notify(title, detail)
+        return summary
+
+    def _pause_with_notify(self, reason: str, error: str):
+        with self._state_lock:
+            already = str(self._state.get("paused_reason") or "") == reason
+            self._state["paused_reason"] = reason
+            self._state["last_error"] = error
+            self._save_state_locked()
+        if not already:
+            self._notify(
+                "收藏夹同步已暂停",
+                f"{error}。处理后在控制台点「立即同步」或恢复同步即可继续，"
+                "本地已归档模型不受影响。",
+            )
+
+    # ---------- 控制 ----------
+
+    def pause(self):
+        with self._state_lock:
+            self._state["paused_reason"] = "manual"
+            self._save_state_locked()
+
+    def resume(self):
+        with self._state_lock:
+            self._state["paused_reason"] = ""
+            self._save_state_locked()
+        self._wake_event.set()
+
+    def reset_failed(self) -> int:
+        reset = 0
+        with self._state_lock:
+            for item in self._state["items"].values():
+                if (item or {}).get("status") == "failed":
+                    item["status"] = "pending"
+                    item["attempts"] = 0
+                    item["last_error"] = ""
+                    reset += 1
+            if reset:
+                self._save_state_locked()
+        return reset
+
+    def run_now(self) -> dict:
+        """异步触发一轮同步（受同样每日上限/间隔约束）。"""
+        if self._running_round:
+            return {"ok": False, "skipped": "already_running"}
+        thread = threading.Thread(
+            target=self.run_once,
+            kwargs={"reason": "manual"},
+            name="favorites-sync-manual",
+            daemon=True,
+        )
+        thread.start()
+        return {"ok": True, "started": True}
+
+    # ---------- 后台线程 ----------
+
+    def should_run(self) -> bool:
+        return bool(self.config().get("enabled"))
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._wake_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="favorites-sync", daemon=True
+        )
+        self._thread.start()
+        self._log("info", "收藏夹同步后台线程已启动")
+
+    def stop(self):
+        self._stop_event.set()
+        self._wake_event.set()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5)
+        self._thread = None
+
+    def sync_with_config(self):
+        if self.should_run():
+            self.start()
+        else:
+            self.stop()
+
+    def _loop(self):
+        # 启动后延迟首跑，避免与服务启动抢资源；resume 可提前唤醒
+        if self._initial_delay_seconds > 0:
+            self._wake_event.wait(timeout=self._initial_delay_seconds)
+            self._wake_event.clear()
+        while not self._stop_event.is_set():
+            if self.should_run():
+                try:
+                    self.run_once(reason="scheduled")
+                except Exception as exc:
+                    self._log("warning", "收藏同步轮询异常: %s", _sanitize_error(exc))
+            interval_seconds = self.config()["poll_interval_hours"] * 3600
+            self._wake_event.wait(timeout=interval_seconds)
+            self._wake_event.clear()

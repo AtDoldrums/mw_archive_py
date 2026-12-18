@@ -68,6 +68,11 @@ from local_model_utils import (
     write_manual_counter as shared_write_manual_counter,
 )
 from tg_push import TelegramPushService, extract_makerworld_model_url
+from favorites_sync import (
+    DEFAULT_FAVORITES_SYNC_CONFIG,
+    FavoritesSyncService,
+    normalize_favorites_sync_config,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent if (BASE_DIR.parent / "h5").exists() else BASE_DIR
@@ -104,6 +109,8 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "local_real_root_path": "",
     },
+    # 国内站收藏夹自动同步归档（默认关，先在控制台探测验证接口再启用）
+    "favorites_sync": deepcopy(DEFAULT_FAVORITES_SYNC_CONFIG),
     "notifications": {
         "web_base_url": "http://127.0.0.1:8001",
         "telegram": {
@@ -3456,6 +3463,30 @@ def _tg_archive_callback(url: str) -> dict:
 TG_SERVICE.set_archive_handler(_tg_archive_callback)
 
 
+def get_favorites_sync_cookie() -> str:
+    """取国内站首个可用 Cookie 条目的值；无可用条目返回空串。"""
+    for candidate in build_cookie_candidate_order(CFG, "cn"):
+        entry = candidate.get("entry") if isinstance(candidate.get("entry"), dict) else {}
+        if _is_cookie_entry_available(entry):
+            return str(entry.get("value") or "").strip()
+    return ""
+
+
+def _favorites_sync_notify(title: str, detail: str):
+    NOTIFIER.notify_alert(build_alert_payload(title=title, summary=detail))
+
+
+FAVORITES_SYNC_SERVICE = FavoritesSyncService(
+    cookie_getter=get_favorites_sync_cookie,
+    archive_fn=archive_model_with_lock,
+    notify_fn=_favorites_sync_notify,
+    logger=logger,
+    config_getter=lambda: CFG.get("favorites_sync") if isinstance(CFG, dict) else {},
+    download_dir_getter=lambda: CFG["download_dir"],
+    state_path=CONFIG_DIR / "favorites_sync_state.json",
+)
+
+
 def sync_runtime_services():
     NOTIFIER.start()
     _ensure_archive_worker_running()
@@ -3463,6 +3494,7 @@ def sync_runtime_services():
         LOCAL_BATCH_WATCHER.start()
     else:
         LOCAL_BATCH_WATCHER.stop()
+    FAVORITES_SYNC_SERVICE.sync_with_config()
 
 
 @app.on_event("startup")
@@ -3474,6 +3506,7 @@ async def startup_events():
 async def shutdown_events():
     _stop_archive_worker()
     LOCAL_BATCH_WATCHER.stop()
+    FAVORITES_SYNC_SERVICE.stop()
     NOTIFIER.stop()
 
 
@@ -3817,6 +3850,59 @@ async def api_local_batch_import_run_upload(
         return report
     finally:
         shutil.rmtree(session_dir, ignore_errors=True)
+
+
+@app.get("/api/favorites-sync/status")
+async def api_favorites_sync_status():
+    return {"status": "ok", **FAVORITES_SYNC_SERVICE.status()}
+
+
+@app.post("/api/favorites-sync/config")
+async def api_save_favorites_sync_config(body: dict):
+    payload = body or {}
+    incoming = (
+        payload.get("favorites_sync")
+        if isinstance(payload.get("favorites_sync"), dict)
+        else payload
+    )
+    raw_cfg = load_raw_config()
+    current = (
+        raw_cfg.get("favorites_sync")
+        if isinstance(raw_cfg.get("favorites_sync"), dict)
+        else {}
+    )
+    merged = dict(current)
+    merged.update(incoming or {})
+    sync_cfg = normalize_favorites_sync_config(merged)
+    raw_cfg["favorites_sync"] = sync_cfg
+    save_raw_config(raw_cfg)
+
+    CFG.update(build_runtime_config(raw_cfg))
+    sync_runtime_services()
+    return {"status": "ok", "config": sync_cfg, **FAVORITES_SYNC_SERVICE.status()}
+
+
+@app.post("/api/favorites-sync/probe")
+async def api_favorites_sync_probe(body: dict = None):
+    # 只拉收藏列表验证接口形状，不归档
+    return {"status": "ok", **FAVORITES_SYNC_SERVICE.probe()}
+
+
+@app.post("/api/favorites-sync/run-now")
+async def api_favorites_sync_run_now(body: dict = None):
+    return {"status": "ok", **FAVORITES_SYNC_SERVICE.run_now()}
+
+
+@app.post("/api/favorites-sync/resume")
+async def api_favorites_sync_resume(body: dict = None):
+    FAVORITES_SYNC_SERVICE.resume()
+    return {"status": "ok", **FAVORITES_SYNC_SERVICE.status()}
+
+
+@app.post("/api/favorites-sync/reset-failed")
+async def api_favorites_sync_reset_failed(body: dict = None):
+    reset = FAVORITES_SYNC_SERVICE.reset_failed()
+    return {"status": "ok", "reset": reset, **FAVORITES_SYNC_SERVICE.status()}
 
 
 @app.post("/api/cookie")
