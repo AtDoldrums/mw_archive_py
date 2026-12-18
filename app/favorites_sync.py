@@ -39,6 +39,12 @@ CN_API_BASE_CANDIDATES = [
 ]
 
 LISTLITE_PATH = "/v1/design-service/my/favorites/listlite"
+# 实测（2026-12-18）：listlite 返回收藏夹列表 {default, download, printLater,
+# total, hits:[{id,title,designCnt,isDefault,...}]}，hits 不是模型；
+# 夹内模型需逐夹 GET /v1/design-service/favorites/{collectionId}。
+COLLECTION_PATH = "/v1/design-service/favorites/{collection_id}"
+SPECIAL_COLLECTION_KEYS = ("default", "download", "printLater")
+_COLLECTION_REQUEST_INTERVAL = 0.7  # 逐夹请求间隔（秒），防频控
 PROFILE_PATHS = [
     "/v1/design-user-service/my/profile",
     "/v1/user-service/my/profile",
@@ -71,6 +77,8 @@ _AUTH_ERROR_KEYWORDS = (
 )
 
 _COLLECTION_HINT_KEYS = {
+    "designcnt",
+    "design_cnt",
     "designcount",
     "modelcount",
     "itemcount",
@@ -319,6 +327,103 @@ def extract_favorite_ids(payload) -> Tuple[List[str], dict]:
     return ids, info
 
 
+_DESIGN_CNT_KEYS = ("designCnt", "designCount", "modelCount", "itemCount",
+                    "designsCount", "design_cnt", "design_count")
+
+
+def _collection_design_cnt(entry: dict) -> Optional[int]:
+    for key in _DESIGN_CNT_KEYS:
+        value = entry.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+    return None
+
+
+def parse_collections(payload) -> List[dict]:
+    """从 listlite 响应解析收藏夹列表（按 id 去重）。
+
+    实测形状：{default, download, printLater, total,
+    hits:[{id,title,titleTranslated,cover,designCover,designCnt,
+    isDefault,status}]}。default/download/printLater 若为带 id 的
+    收藏夹对象也纳入，与 hits 按 id 去重。只保留 id/标题/计数等
+    非敏感字段。
+    """
+    collections: List[dict] = []
+    seen = set()
+
+    def _add(entry, source_key: str):
+        if not isinstance(entry, dict):
+            return
+        cid = _coerce_id(entry.get("id")) or _coerce_id(entry.get("collectionId"))
+        if not cid or cid in seen:
+            return
+        # 收藏夹条目应带 designCnt 等计数或 isDefault；无任何收藏夹特征
+        # 的普通对象不当收藏夹，避免误判
+        if _collection_design_cnt(entry) is None and "isDefault" not in entry \
+                and source_key not in SPECIAL_COLLECTION_KEYS:
+            return
+        seen.add(cid)
+        collections.append({
+            "id": cid,
+            "title": str(entry.get("title") or entry.get("name") or "")[:80],
+            "design_cnt": _collection_design_cnt(entry),
+            "is_default": bool(entry.get("isDefault")),
+            "source_key": source_key,
+        })
+
+    def _walk(obj):
+        if isinstance(obj, list):
+            for entry in obj:
+                _add(entry, "hits")
+        elif isinstance(obj, dict):
+            for key in SPECIAL_COLLECTION_KEYS:
+                _add(obj.get(key), key)
+            for key in _LIST_CONTAINER_KEYS:
+                value = obj.get(key)
+                if isinstance(value, list):
+                    for entry in value:
+                        _add(entry, key)
+                elif isinstance(value, dict):
+                    _walk(value)
+
+    _walk(payload)
+    return collections
+
+
+def _has_list_container(payload, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
+    if isinstance(payload, list):
+        return True
+    if isinstance(payload, dict):
+        for key in _LIST_CONTAINER_KEYS:
+            value = payload.get(key)
+            if isinstance(value, list):
+                return True
+            if isinstance(value, dict) and _has_list_container(value, _depth + 1):
+                return True
+    return False
+
+
+def extract_collection_design_ids(payload, collection_id: str) -> Tuple[List[str], dict]:
+    """从单个收藏夹接口响应提取夹内模型 ID。
+
+    防御式解析 hits/designs/list/items/data 等键与 id/designId/嵌套
+    design；响应若只有收藏夹元数据（无列表），其自身 id 是收藏夹 ID，
+    不能当模型 ID 返回。
+    """
+    ids, info = extract_favorite_ids(payload)
+    if info.get("looks_like_collections") and not _has_list_container(payload):
+        info["recognized"] = False
+        return [], info
+    if ids and not _has_list_container(payload):
+        ids = [i for i in ids if i != str(collection_id)]
+        if not ids:
+            info["recognized"] = False
+    return ids, info
+
+
+
 def _extract_user_id(payload) -> Optional[str]:
     if isinstance(payload, dict):
         for key in ("userId", "user_id", "uid", "id"):
@@ -352,11 +457,16 @@ def fetch_favorite_ids(
     session=None,
     timeout: int = 20,
     bases: Optional[List[str]] = None,
+    sleep_fn=None,
 ) -> Tuple[List[str], dict]:
-    """拉取收藏 design ID 列表，依次尝试 base×路径组合，成功即停。
+    """拉取全部收藏 design ID：listlite 拉收藏夹 -> 逐夹取模型 -> 去重汇总。
 
-    返回 (ids, probe_info)。全部失败时抛 FavoritesSyncError，
-    其 probe_info 含每次尝试的 URL/状态/形状摘要（不含 cookie/token）。
+    实测 listlite 返回收藏夹列表而非模型（见 COLLECTION_PATH 注释）。
+    单个收藏夹失败不中断整体（记入 probe_info.collection_errors），
+    全部收藏夹失败才 fallback 到 favorites/designs/{userId} 分页。
+    返回 (ids, probe_info)，count/designs_count 均为去重后模型数；
+    全部失败抛 FavoritesSyncError，probe_info 含每次尝试的
+    URL/状态/形状摘要（不含 cookie/token）。
     """
     cookie = (cookie or "").strip()
     if not cookie:
@@ -366,6 +476,7 @@ def fetch_favorite_ids(
     base_list = [b.rstrip("/") for b in (bases or CN_API_BASE_CANDIDATES)]
     attempts: List[dict] = []
     saw_auth_status = False
+    _sleep = sleep_fn or time.sleep
 
     def _get(url: str):
         nonlocal saw_auth_status
@@ -385,7 +496,88 @@ def fetch_favorite_ids(
                 payload = None
         return status, payload
 
-    # 1) listlite：轻量收藏 ID 列表
+    def _fetch_collection(base: str, coll: dict):
+        """分页拉单个收藏夹内模型 ID。返回 (ids, summary, error_or_None)。"""
+        cid = coll["id"]
+        ids: List[str] = []
+        seen = set()
+        total = coll.get("design_cnt")
+        summary = {
+            "id": cid,
+            "title": coll.get("title") or "",
+            "design_cnt": coll.get("design_cnt"),
+            "source_key": coll.get("source_key") or "",
+            "parsed_count": 0,
+            "shape": None,
+            "status": None,
+        }
+        page_ok = False
+        last_error = None
+        for page in range(_MAX_PAGES):
+            offset = page * _PAGE_LIMIT
+            url = (
+                f"{base}{COLLECTION_PATH.format(collection_id=cid)}"
+                f"?offset={offset}&limit={_PAGE_LIMIT}"
+            )
+            status, payload = _get(url)
+            if page == 0 and (status is None or status != 200 or payload is None):
+                # 带分页参数失败时，无参数再试一次（接口可能不支持分页参数）
+                bare_url = f"{base}{COLLECTION_PATH.format(collection_id=cid)}"
+                attempts.append({"url": url, "status": status,
+                                 "collection_id": cid})
+                _sleep(_COLLECTION_REQUEST_INTERVAL)
+                status, payload = _get(bare_url)
+                url = bare_url
+            summary["status"] = status
+            if status is None or status != 200 or payload is None:
+                last_error = f"收藏夹 {cid} 接口返回 {status}"
+                attempts.append({"url": url, "status": status,
+                                 "collection_id": cid})
+                break
+            page_ids, info = extract_collection_design_ids(payload, cid)
+            if page == 0 and not info["recognized"] and "?" in url:
+                bare_url = f"{base}{COLLECTION_PATH.format(collection_id=cid)}"
+                attempts.append({"url": url, "status": status,
+                                 "collection_id": cid,
+                                 "shape": info["shape"], "parsed_count": 0})
+                _sleep(_COLLECTION_REQUEST_INTERVAL)
+                status, payload = _get(bare_url)
+                url = bare_url
+                summary["status"] = status
+                if status is None or status != 200 or payload is None:
+                    last_error = f"收藏夹 {cid} 接口返回 {status}"
+                    attempts.append({"url": url, "status": status,
+                                     "collection_id": cid})
+                    break
+                page_ids, info = extract_collection_design_ids(payload, cid)
+            summary["shape"] = info["shape"]
+            attempts.append({
+                "url": url, "status": status, "collection_id": cid,
+                "shape": info["shape"], "parsed_count": len(page_ids),
+            })
+            if not info["recognized"]:
+                last_error = f"收藏夹 {cid} 响应形状未识别"
+                break
+            page_ok = True
+            if info.get("total") is not None:
+                total = info["total"]
+            new_on_page = 0
+            for design_id in page_ids:
+                if design_id not in seen:
+                    seen.add(design_id)
+                    ids.append(design_id)
+                    new_on_page += 1
+            if total is not None and len(ids) >= total:
+                break
+            if new_on_page == 0 or len(page_ids) < _PAGE_LIMIT:
+                break
+            _sleep(_COLLECTION_REQUEST_INTERVAL)
+        summary["parsed_count"] = len(ids)
+        if not page_ok:
+            return [], summary, last_error or f"收藏夹 {cid} 拉取失败"
+        return ids, summary, None
+
+    # 1) listlite 拉收藏夹，逐夹取模型
     for base in base_list:
         url = f"{base}{LISTLITE_PATH}"
         status, payload = _get(url)
@@ -394,29 +586,60 @@ def fetch_favorite_ids(
         if status != 200 or payload is None:
             attempts.append({"url": url, "status": status})
             continue
-        ids, info = extract_favorite_ids(payload)
-        attempt = {
-            "url": url,
-            "status": status,
-            "shape": info["shape"],
-            "parsed_count": len(ids),
-            "looks_like_collections": info["looks_like_collections"],
-        }
-        attempts.append(attempt)
-        if info["recognized"] and not info["looks_like_collections"]:
+        collections = parse_collections(payload)
+        design_cnt_sum = sum(
+            c["design_cnt"] for c in collections if c.get("design_cnt")
+        )
+        attempts.append({
+            "url": url, "status": status,
+            "shape": summarize_shape(payload),
+            "collections_count": len(collections),
+            "design_cnt_sum": design_cnt_sum,
+            "looks_like_collections": bool(collections),
+        })
+        if not collections:
+            continue
+        all_ids: List[str] = []
+        seen_all = set()
+        summaries: List[dict] = []
+        collection_errors: List[dict] = []
+        ok_collections = 0
+        for idx, coll in enumerate(collections):
+            if idx > 0:
+                _sleep(_COLLECTION_REQUEST_INTERVAL)
+            coll_ids, summary, error = _fetch_collection(base, coll)
+            summaries.append(summary)
+            if error:
+                collection_errors.append(
+                    {"collection_id": coll["id"], "title": coll.get("title") or "",
+                     "error": _sanitize_error(error, cookie)}
+                )
+                continue
+            ok_collections += 1
+            for design_id in coll_ids:
+                if design_id not in seen_all:
+                    seen_all.add(design_id)
+                    all_ids.append(design_id)
+        if ok_collections > 0:
             probe = {
                 "ok": True,
-                "endpoint": "listlite",
+                "endpoint": "listlite+collections",
                 "url": url,
                 "status": status,
-                "count": len(ids),
-                "total": info.get("total"),
-                "shape": info["shape"],
+                "count": len(all_ids),
+                "designs_count": len(all_ids),
+                "collections_count": len(collections),
+                "design_cnt_sum": design_cnt_sum,
+                "total": design_cnt_sum,
+                "collections": summaries,
+                "collection_errors": collection_errors,
+                "shape": summarize_shape(payload),
                 "attempts": attempts,
             }
-            return ids, probe
+            return all_ids, probe
+        # 全部收藏夹失败：继续试下一个 base，最后 fallback 分页接口
 
-    # 2) profile 取 userId 后分页拉收藏模型列表
+    # 2) fallback：profile 取 userId 后分页拉收藏模型列表
     for base in base_list:
         user_id = None
         for profile_path in PROFILE_PATHS:
@@ -481,6 +704,7 @@ def fetch_favorite_ids(
                 break
             if new_on_page == 0 or len(page_ids) < _PAGE_LIMIT:
                 break
+            _sleep(_COLLECTION_REQUEST_INTERVAL)
         if page_ok:
             probe = {
                 "ok": True,
@@ -488,7 +712,12 @@ def fetch_favorite_ids(
                 "url": f"{base}{FAVORITES_DESIGNS_PATH.format(user_id=user_id)}",
                 "status": 200,
                 "count": len(ids),
+                "designs_count": len(ids),
+                "collections_count": 0,
+                "design_cnt_sum": None,
                 "total": total,
+                "collections": [],
+                "collection_errors": [],
                 "shape": last_shape,
                 "attempts": attempts,
             }

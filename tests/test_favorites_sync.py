@@ -13,6 +13,7 @@ from favorites_sync import (
     FavoritesSyncService,
     extract_favorite_ids,
     fetch_favorite_ids,
+    parse_collections,
     scan_local_archived_ids,
 )
 
@@ -90,16 +91,17 @@ class ExtractFavoriteIdsTest(unittest.TestCase):
 
     def test_collection_like_entries_not_treated_as_designs(self):
         payload = {
-            "total": 2,
+            "total": 3,
             "hits": [
                 {"id": 500, "name": "我的收藏夹", "designCount": 42},
                 {"id": 501, "name": "另一个", "modelCount": 3},
+                {"id": 502, "title": "实测形状", "designCnt": 7, "isDefault": False},
             ],
         }
         ids, info = extract_favorite_ids(payload)
         self.assertEqual(ids, [])
         self.assertTrue(info["looks_like_collections"])
-        self.assertEqual(info["collection_like_count"], 2)
+        self.assertEqual(info["collection_like_count"], 3)
 
     def test_unrecognized_shape(self):
         ids, info = extract_favorite_ids({"message": "ok"})
@@ -109,21 +111,127 @@ class ExtractFavoriteIdsTest(unittest.TestCase):
 
 class FetchFavoriteIdsTest(unittest.TestCase):
     def test_listlite_success_with_auth_headers(self):
+        # 实测形状：listlite 返回收藏夹，逐夹拉模型汇总
         session = _FakeSession(
-            [("listlite", _FakeResponse(200, [1, 2, 3]))]
+            [
+                ("listlite", _FakeResponse(200, {
+                    "default": {"id": 900, "title": "默认收藏夹", "designCnt": 2,
+                                "isDefault": True},
+                    "download": None,
+                    "printLater": None,
+                    "total": 1,
+                    "hits": [{"id": 900, "title": "默认收藏夹", "designCnt": 2,
+                              "isDefault": True, "status": 0}],
+                })),
+                ("/favorites/900", _FakeResponse(
+                    200, {"total": 2, "hits": [{"id": 1}, {"id": 2}]})),
+            ]
         )
         ids, probe = fetch_favorite_ids(
-            "token=fake-token-value; other=x", session=session,
-            bases=["https://api.example.cn"],
+            "token=fake-token-value", session=session,
+            bases=["https://api.example.cn"], sleep_fn=lambda *_: None,
         )
-        self.assertEqual(ids, ["1", "2", "3"])
+        self.assertEqual(ids, ["1", "2"])
         self.assertTrue(probe["ok"])
-        self.assertEqual(probe["endpoint"], "listlite")
+        self.assertEqual(probe["endpoint"], "listlite+collections")
+        self.assertEqual(probe["count"], 2)
+        self.assertEqual(probe["designs_count"], 2)
+        self.assertEqual(probe["collections_count"], 1)
+        self.assertEqual(probe["design_cnt_sum"], 2)
         headers = session.calls[0][1]
         self.assertEqual(headers["Authorization"], "Bearer fake-token-value")
         self.assertIn("fake-token-value", headers["Cookie"])
         # probe 信息绝不含 cookie/token 值
         self.assertNotIn("fake-token-value", json.dumps(probe))
+
+    def test_parse_collections_special_keys_dedup(self):
+        payload = {
+            "default": {"id": 1, "title": "默认", "designCnt": 10, "isDefault": True},
+            "download": {"id": 2, "title": "已下载", "designCnt": 3},
+            "printLater": {"id": 3, "title": "稍后打印", "designCnt": 0},
+            "total": 2,
+            "hits": [
+                {"id": 1, "title": "默认", "designCnt": 10, "isDefault": True},
+                {"id": 4, "title": "自定义夹", "designCnt": 5, "isDefault": False},
+            ],
+        }
+        colls = parse_collections(payload)
+        self.assertEqual([c["id"] for c in colls], ["1", "2", "3", "4"])
+        self.assertEqual(sum(c["design_cnt"] for c in colls), 18)
+
+    def test_collections_aggregate_dedup_and_single_failure_tolerated(self):
+        session = _FakeSession(
+            [
+                ("listlite", _FakeResponse(200, {
+                    "total": 3,
+                    "hits": [
+                        {"id": 10, "title": "夹A", "designCnt": 2},
+                        {"id": 11, "title": "夹B", "designCnt": 2},
+                        {"id": 12, "title": "坏夹", "designCnt": 9},
+                    ],
+                })),
+                ("/favorites/10", _FakeResponse(
+                    200, {"hits": [{"id": 100}, {"designId": 101}]})),
+                ("/favorites/11", _FakeResponse(
+                    200, {"data": {"designs": [{"design": {"id": 101}},
+                                               {"id": 102}]}})),
+                ("/favorites/12", _FakeResponse(500)),
+            ]
+        )
+        ids, probe = fetch_favorite_ids(
+            "token=fake", session=session,
+            bases=["https://api.example.cn"], sleep_fn=lambda *_: None,
+        )
+        self.assertEqual(ids, ["100", "101", "102"])
+        self.assertEqual(probe["collections_count"], 3)
+        self.assertEqual(probe["design_cnt_sum"], 13)
+        self.assertEqual(probe["designs_count"], 3)
+        self.assertEqual(len(probe["collection_errors"]), 1)
+        self.assertEqual(probe["collection_errors"][0]["collection_id"], "12")
+        self.assertEqual(
+            [c["parsed_count"] for c in probe["collections"]], [2, 2, 0])
+
+    def test_all_collections_fail_falls_back_to_designs(self):
+        session = _FakeSession(
+            [
+                ("listlite", _FakeResponse(200, {
+                    "total": 1,
+                    "hits": [{"id": 10, "title": "夹A", "designCnt": 2}],
+                })),
+                ("/favorites/10", _FakeResponse(404)),
+                ("my/profile", _FakeResponse(200, {"id": 5})),
+                ("favorites/designs/5", _FakeResponse(
+                    200, {"total": 1, "hits": [{"id": 42}]})),
+            ]
+        )
+        ids, probe = fetch_favorite_ids(
+            "token=fake", session=session,
+            bases=["https://api.example.cn"], sleep_fn=lambda *_: None,
+        )
+        self.assertEqual(ids, ["42"])
+        self.assertEqual(probe["endpoint"], "favorites/designs")
+
+    def test_collection_metadata_only_not_treated_as_design(self):
+        # 夹接口只返回收藏夹元数据时，其 id 不能当模型
+        session = _FakeSession(
+            [
+                ("listlite", _FakeResponse(200, {
+                    "total": 1,
+                    "hits": [{"id": 10, "title": "夹A", "designCnt": 0}],
+                })),
+                ("/favorites/10", _FakeResponse(
+                    200, {"id": 10, "title": "夹A", "designCnt": 0})),
+                ("my/profile", _FakeResponse(200, {"id": 5})),
+                ("favorites/designs/5", _FakeResponse(
+                    200, {"total": 1, "hits": [{"id": 42}]})),
+            ]
+        )
+        ids, probe = fetch_favorite_ids(
+            "token=fake", session=session,
+            bases=["https://api.example.cn"], sleep_fn=lambda *_: None,
+        )
+        self.assertNotIn("10", ids)
+        self.assertEqual(ids, ["42"])
 
     def test_fallback_to_paginated_designs(self):
         def designs(url):
@@ -145,7 +253,7 @@ class FetchFavoriteIdsTest(unittest.TestCase):
             _FakeResponse(200, {"total": 2, "hits": [{"id": 1}, {"id": 2}]}),
         )
         ids, probe = fetch_favorite_ids(
-            "token=fake", session=session, bases=["https://api.example.cn"]
+            "token=fake", session=session, bases=["https://api.example.cn"], sleep_fn=lambda *_: None
         )
         self.assertEqual(ids, ["1", "2"])
         self.assertEqual(probe["endpoint"], "favorites/designs")
@@ -168,7 +276,7 @@ class FetchFavoriteIdsTest(unittest.TestCase):
             ]
         )
         ids, probe = fetch_favorite_ids(
-            "token=fake", session=session, bases=["https://api.example.cn"]
+            "token=fake", session=session, bases=["https://api.example.cn"], sleep_fn=lambda *_: None
         )
         self.assertEqual(ids, ["42"])
         self.assertTrue(probe["attempts"][0]["looks_like_collections"])
