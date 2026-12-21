@@ -3,6 +3,8 @@ import re
 import shutil
 import sys
 import subprocess
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -758,37 +760,75 @@ def _unique_preserve(seq: List[str]) -> List[str]:
     return out
 
 
+# ---- 3MF 下载请求模式（v5.8.6）----
+# 旧实现对每个 instance 生成最多约 32 个候选 URL 逐个请求，失败后再用 curl
+# 把全部候选重放一遍；一个多配置模型可产生数百次下载接口请求，极易触发
+# MakerWorld 风控/验证。新模式：候选压到个位数且 api.bambulab.* 优先（无
+# Cloudflare、Bearer token），成功模板进程内缓存后下次只试 1 个，instance
+# 间限速，429/验证页立即停止，不再继续试其余候选。
+
+INSTANCE_3MF_MIN_INTERVAL_SECONDS = 1.5
+
+_3mf_template_cache: Dict[str, str] = {}
+_3mf_cache_lock = threading.Lock()
+_3mf_rate_lock = threading.Lock()
+_3mf_last_request_at = [0.0]
+_last_3mf_failure: Dict[str, object] = {}
+
+
+def get_last_3mf_failure() -> Dict[str, object]:
+    """最近一次 fetch_instance_3mf 失败原因（供上层 streak/诊断判定）。
+
+    reason: rate_limited(429) / challenge(验证页) / http_error / no_url /
+    network_error；statuses 为各候选 host:status 汇总，不含 cookie/token。
+    """
+    return dict(_last_3mf_failure)
+
+
+def _clear_3mf_template_cache() -> None:
+    with _3mf_cache_lock:
+        _3mf_template_cache.clear()
+
+
+def _instance_platform(api_url, origin, api_host_hint) -> str:
+    for value in (origin, api_url, api_host_hint):
+        host = (urlparse(value or "").hostname or "").lower()
+        if host.endswith(".cn"):
+            return "cn"
+        if host.endswith(".com"):
+            return "global"
+    return "cn"
+
+
 def _build_instance_api_candidates(
     inst_id: int,
     api_url: Optional[str],
     origin: Optional[str],
     api_host_hint: Optional[str],
 ) -> List[str]:
-    candidates = []
+    platform = _instance_platform(api_url, origin, api_host_hint)
+    api_base = "https://api.bambulab.cn" if platform == "cn" else "https://api.bambulab.com"
+    other_api_base = "https://api.bambulab.com" if platform == "cn" else "https://api.bambulab.cn"
+    path = f"/v1/design-service/instance/{inst_id}/f3mf"
+
+    candidates = [
+        f"{api_base}{path}?type=download&fileType=",
+        f"{api_base}{path}?type=download&fileType=3mf",
+    ]
+    hint_base = _normalize_api_base(api_host_hint)
+    if hint_base and "makerworld" not in hint_base:
+        candidates.append(f"{hint_base}{path}?type=download&fileType=")
     if api_url:
         candidates.append(api_url)
-
-    bases = []
-    for base in [origin, api_host_hint, "https://api.bambulab.cn", "https://api.bambulab.com"]:
-        normalized = _normalize_api_base(base)
-        if normalized:
-            bases.append(normalized)
-
-    path_templates = [
-        "/api/v1/design-service/instance/{id}/f3mf",
-        "/v1/design-service/instance/{id}/f3mf",
-    ]
-    prefixes = ["", "/makerworld"]
-    file_types = ["", "3mf"]
-
-    for base in bases:
-        for prefix in prefixes:
-            for path in path_templates:
-                for file_type in file_types:
-                    candidates.append(
-                        f"{base}{prefix}{path.format(id=inst_id)}?type=download&fileType={file_type}"
-                    )
-
+    origin_base = _normalize_api_base(origin)
+    if origin_base:
+        candidates.append(
+            f"{origin_base}/api/v1/design-service/instance/{inst_id}/f3mf?type=download&fileType="
+        )
+        candidates.append(
+            f"{origin_base}/makerworld/api/v1/design-service/instance/{inst_id}/f3mf?type=download&fileType="
+        )
+    candidates.append(f"{other_api_base}{path}?type=download&fileType=")
     return _unique_preserve(candidates)
 
 
@@ -822,6 +862,17 @@ def _looks_like_html(text: str) -> bool:
     return head.startswith("<!doctype html") or "<html" in head
 
 
+def _throttle_instance_3mf(sleep_fn, clock_fn) -> None:
+    """instance 间限速：与上一次 f3mf 请求至少间隔配置秒数。"""
+    with _3mf_rate_lock:
+        now = clock_fn()
+        wait = INSTANCE_3MF_MIN_INTERVAL_SECONDS - (now - _3mf_last_request_at[0])
+        if _3mf_last_request_at[0] > 0 and wait > 0:
+            sleep_fn(wait)
+            now = clock_fn()
+        _3mf_last_request_at[0] = now
+
+
 def fetch_instance_3mf(
     session: requests.Session,
     inst_id: int,
@@ -829,102 +880,113 @@ def fetch_instance_3mf(
     api_url: str = None,
     api_host_hint: Optional[str] = None,
     origin: Optional[str] = None,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
 ):
     """
-    获取实例的 3MF 下载地址，允许外部传入 api_url，并自动回退不同 API Host。
-    返回: (name, url, used_api_url)
+    获取实例的 3MF 下载地址。返回: (name, url, used_api_url)
+    失败原因见 get_last_3mf_failure()。
     """
-    candidates = _build_instance_api_candidates(inst_id, api_url, origin, api_host_hint)
-    auth_token = _extract_auth_token(raw_cookie)
-    last_error = None
-    for candidate in candidates:
-        try:
-            headers = {
-                "Accept": "application/json, text/plain, */*",
-                "Referer": origin or "https://makerworld.com.cn/",
-                "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0 (MW-Fetcher)"),
-            }
-            if raw_cookie:
-                headers["Cookie"] = raw_cookie
-            if auth_token:
-                headers["Authorization"] = f"Bearer {auth_token}"
-                headers["token"] = auth_token
-                headers["X-Token"] = auth_token
-                headers["X-Access-Token"] = auth_token
-            r = session.get(
-                candidate,
-                timeout=30,
-                headers=headers,
-            )
-            log("[3MF] GET", candidate, "status", r.status_code)
-            text_preview = r.text[:200] if r.text else ""
-            log("[3MF] 响应前 200 字符:", text_preview)
-            if r.status_code >= 400:
-                if _is_cloudflare_challenge(text_preview) or _looks_like_html(text_preview):
-                    continue
-                last_error = RuntimeError(f"status={r.status_code}")
-                continue
-            try:
-                data = r.json()
-            except Exception as je:
-                if _is_cloudflare_challenge(text_preview) or _looks_like_html(text_preview):
-                    continue
-                last_error = je
-                continue
-            name, url = _extract_instance_download(data)
-            if url:
-                return name, url, candidate
-        except Exception as e:
-            last_error = e
-            continue
+    platform = _instance_platform(api_url, origin, api_host_hint)
+    origin_host = (urlparse(origin or api_url or "").hostname or platform).lower()
+    cache_key = f"{platform}|{origin_host}"
 
-    log("3MF 获取失败(尝试 curl)", inst_id, last_error)
+    candidates = _build_instance_api_candidates(inst_id, api_url, origin, api_host_hint)
+    with _3mf_cache_lock:
+        template = _3mf_template_cache.get(cache_key)
+    if template:
+        cached_url = template.replace("{id}", str(inst_id))
+        candidates = [cached_url] + [c for c in candidates if c != cached_url]
+
+    _throttle_instance_3mf(sleep_fn, clock_fn)
+
+    auth_token = _extract_auth_token(raw_cookie)
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Referer": origin or "https://makerworld.com.cn/",
+        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0 (MW-Fetcher)"),
+    }
+    if raw_cookie:
+        headers["Cookie"] = raw_cookie
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+        headers["token"] = auth_token
+        headers["X-Token"] = auth_token
+        headers["X-Access-Token"] = auth_token
+
+    attempts = []  # host:status 汇总，不记 cookie/token/响应体
+    reason = "no_url"
+    saw_http_response = False
+
     for candidate in candidates:
+        host = urlparse(candidate).hostname or "?"
+        try:
+            r = session.get(candidate, timeout=30, headers=headers)
+        except Exception:
+            attempts.append(f"{host}:network_error")
+            reason = "network_error"
+            continue
+        saw_http_response = True
+        attempts.append(f"{host}:{r.status_code}")
+        text_preview = r.text[:500] if r.text else ""
+        if r.status_code == 429:
+            reason = "rate_limited"
+            break  # 已被限流，立即停，不要继续锤其余候选
+        if _is_cloudflare_challenge(text_preview) or _looks_like_html(text_preview):
+            reason = "challenge"
+            break  # 验证页同理立即停
+        if r.status_code >= 400:
+            reason = "http_error"
+            continue
+        try:
+            data = r.json()
+        except Exception:
+            reason = "no_url"
+            continue
+        name, url = _extract_instance_download(data)
+        if url:
+            with _3mf_cache_lock:
+                _3mf_template_cache[cache_key] = candidate.replace(str(inst_id), "{id}", 1)
+            _last_3mf_failure.clear()
+            log("[3MF] inst", inst_id, "ok via", host, "attempts", ",".join(attempts))
+            return name, url, candidate
+        reason = "no_url"
+
+    # curl 兜底：仅当 requests 全部网络异常（无任何 HTTP 响应）时试第一个候选，
+    # 不再把全部候选重放一遍。
+    if not saw_http_response and candidates:
+        candidate = candidates[0]
+        host = urlparse(candidate).hostname or "?"
         cmd = [
-            "curl",
-            "-sSL",
-            "--compressed",
-            "-H",
-            "Accept: application/json, text/plain, */*",
-            "-H",
-            f"Cookie: {raw_cookie}",
-            "-H",
-            f"Referer: {origin or 'https://makerworld.com.cn/'}",
-            "-H",
-            f"User-Agent: {session.headers.get('User-Agent', 'Mozilla/5.0 (MW-Fetcher-curl)')}",
+            "curl", "-sSL", "--compressed",
+            "-H", "Accept: application/json, text/plain, */*",
+            "-H", f"Cookie: {raw_cookie}",
+            "-H", f"Referer: {origin or 'https://makerworld.com.cn/'}",
+            "-H", f"User-Agent: {headers['User-Agent']}",
         ]
         if auth_token:
-            cmd.extend([
-                "-H",
-                f"Authorization: Bearer {auth_token}",
-                "-H",
-                f"token: {auth_token}",
-                "-H",
-                f"X-Token: {auth_token}",
-                "-H",
-                f"X-Access-Token: {auth_token}",
-            ])
+            cmd.extend(["-H", f"Authorization: Bearer {auth_token}"])
         cmd.append(candidate)
         try:
-            res = subprocess.run(cmd, capture_output=True, text=False)
-            if res.returncode != 0:
-                err_msg = res.stderr.decode(errors="ignore") if res.stderr else ""
-                log("3MF curl 失败 code=", res.returncode, "stderr:", err_msg[:200])
-                continue
-            body = res.stdout or b""
-            preview = body[:200]
-            log("3MF curl 返回长度:", len(body), "前 200 字符:", preview)
-            try:
-                data = json.loads(body.decode("utf-8", errors="ignore"))
-            except Exception as je:
-                log("3MF curl JSON 解析失败:", je)
-                continue
-            name, url = _extract_instance_download(data)
-            if url:
-                return name, url, candidate
-        except Exception as ce:
-            log("3MF curl 调用异常:", ce)
-            continue
+            res = subprocess.run(cmd, capture_output=True, text=False, timeout=40)
+            attempts.append(f"{host}:curl")
+            if res.returncode == 0 and res.stdout:
+                data = json.loads(res.stdout.decode("utf-8", errors="ignore"))
+                name, url = _extract_instance_download(data)
+                if url:
+                    with _3mf_cache_lock:
+                        _3mf_template_cache[cache_key] = candidate.replace(str(inst_id), "{id}", 1)
+                    _last_3mf_failure.clear()
+                    log("[3MF] inst", inst_id, "ok via curl", host, "attempts", ",".join(attempts))
+                    return name, url, candidate
+        except Exception:
+            attempts.append(f"{host}:curl_error")
+
+    _last_3mf_failure.clear()
+    _last_3mf_failure.update(
+        {"inst_id": inst_id, "reason": reason, "attempts": attempts, "platform": platform}
+    )
+    log("[3MF] inst", inst_id, "failed reason", reason, "attempts", ",".join(attempts))
     return "", "", api_url or ""
 
 

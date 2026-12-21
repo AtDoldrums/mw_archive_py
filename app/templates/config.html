@@ -167,7 +167,7 @@
               <input type="number" id="favSyncWindowEnd" class="form-input" min="0" max="23" step="1" value="8">
             </div>
           </div>
-          <div class="text-muted text-small mt-sm">定时归档只在窗口内执行（默认凌晨 2-8 点，起止相同表示全天不限，可跨午夜如 23-5）；窗口外只检查新收藏并入队。「立即同步」不受窗口限制。</div>
+          <div class="text-muted text-small mt-sm">定时归档只在窗口内执行（默认凌晨 2-8 点，起止相同表示全天不限，可跨午夜如 23-5）；窗口与每日上限按配置时区计算（默认 Asia/Shanghai，不受容器时区影响）；窗口外只检查新收藏并入队。「立即同步」不受窗口限制。</div>
           <div class="text-muted text-small mt-sm" id="favSyncWindowInfo">归档窗口: -</div>
 
           <div class="text-muted text-small mt-sm" id="favSyncCounts">收藏总数: - / 已存: - / 待补: - / 失败: -</div>
@@ -907,7 +907,7 @@
       const win = (data && data.archive_window) || {};
       document.getElementById('favSyncWindowInfo').textContent = win.all_day
         ? '归档窗口: 全天不限'
-        : `归档窗口: ${win.start_hour ?? 2}:00-${win.end_hour ?? 8}:00，当前${win.in_window ? '在窗口内' : '不在窗口内'}，下次开始 ${win.next_start_at ? formatDateTimeText(win.next_start_at) : '-'}`;
+        : `归档窗口: ${win.start_hour ?? 2}:00-${win.end_hour ?? 8}:00（${win.timezone || cfg.timezone || 'Asia/Shanghai'}${win.timezone_fallback ? '，时区加载失败已回退本地时间' : ''}），当前${win.in_window ? '在窗口内' : '不在窗口内'}，下次开始 ${win.next_start_at ? formatDateTimeText(win.next_start_at) : '-'}`;
       const saved = Number(counts.archived || 0) + Number(counts.existing || 0);
       document.getElementById('favSyncCounts').textContent =
         `收藏总数: ${counts.favorites_total ?? '-'} / 已存: ${saved} / 待补: ${counts.pending ?? '-'} / 失败: ${counts.failed ?? '-'}` +

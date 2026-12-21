@@ -2,7 +2,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -662,7 +662,7 @@ class ArchiveWindowTest(unittest.TestCase):
             status = harness.service.status()
             self.assertFalse(status["archive_window"]["in_window"])
             self.assertEqual(
-                status["archive_window"]["next_start_at"], "2026-12-19T02:00:00"
+                status["archive_window"]["next_start_at"], "2026-12-19T02:00:00+08:00"
             )
             # 进入窗口后定时轮次正常归档
             harness.now = datetime(2026, 12, 19, 2, 5)
@@ -711,6 +711,70 @@ class ArchiveWindowTest(unittest.TestCase):
             summary = harness.service.run_once(reason="scheduled")
             self.assertEqual(summary["archived"], 1)
             self.assertTrue(harness.service.status()["archive_window"]["all_day"])
+
+
+class TimezoneTest(unittest.TestCase):
+    """容器 UTC 时窗口/daily 仍按 Asia/Shanghai 计算（v5.8.5）。"""
+
+    def test_utc_evening_is_shanghai_early_morning_in_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1"])
+            # UTC 2026-12-18 18:49 = 上海 2026-12-19 02:49，窗口 2-8 内
+            harness.now = datetime(2026, 12, 18, 18, 49, tzinfo=timezone.utc)
+            win = harness.service.archive_window_status()
+            self.assertTrue(win["in_window"])
+            self.assertEqual(win["timezone"], "Asia/Shanghai")
+            self.assertFalse(win["timezone_fallback"])
+            # 下次窗口为上海 12-20 02:00（带 +08:00）
+            self.assertEqual(win["next_start_at"], "2026-12-20T02:00:00+08:00")
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["archived"], 1)
+            self.assertEqual(summary["skipped_outside_window"], 0)
+            state = harness.state()
+            # daily 日期按上海日期切分，last_poll_at 带上海偏移
+            self.assertEqual(state["daily"], {"date": "2026-12-19", "count": 1})
+            self.assertEqual(state["last_poll_at"], "2026-12-19T02:49:00+08:00")
+
+    def test_utc_morning_is_shanghai_afternoon_outside_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1"])
+            # UTC 04:00 = 上海 12:00，窗口外只入队不归档
+            harness.now = datetime(2026, 12, 19, 4, 0, tzinfo=timezone.utc)
+            win = harness.service.archive_window_status()
+            self.assertFalse(win["in_window"])
+            self.assertEqual(win["next_start_at"], "2026-12-20T02:00:00+08:00")
+            summary = harness.service.run_once(reason="scheduled")
+            self.assertEqual(summary["archived"], 0)
+            self.assertEqual(summary["skipped_outside_window"], 1)
+
+    def test_naive_fake_clock_treated_as_configured_wall_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(tmp, ["1"])
+            harness.now = datetime(2026, 12, 19, 2, 49)  # naive = 上海墙钟
+            self.assertTrue(harness.service.archive_window_status()["in_window"])
+
+    def test_invalid_timezone_falls_back_to_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _ServiceHarness(
+                tmp, ["1"], config={"timezone": "Not/AZone"}
+            )
+            harness.now = datetime(2026, 12, 19, 2, 49)
+            win = harness.service.archive_window_status()
+            self.assertTrue(win["timezone_fallback"])
+            self.assertTrue(win["in_window"])  # naive 原样按本地判定
+
+    def test_config_timezone_default_and_normalize(self):
+        self.assertEqual(
+            normalize_favorites_sync_config({})["timezone"], "Asia/Shanghai"
+        )
+        self.assertEqual(
+            normalize_favorites_sync_config({"timezone": "  "})["timezone"],
+            "Asia/Shanghai",
+        )
+        self.assertEqual(
+            normalize_favorites_sync_config({"timezone": "UTC"})["timezone"],
+            "UTC",
+        )
 
 
 if __name__ == "__main__":

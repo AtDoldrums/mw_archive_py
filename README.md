@@ -273,19 +273,22 @@ docker-compose up -d
 行为说明：
 - 首次启用会把全部收藏纳入待补队列分批补存，本地已归档的自动跳过；之后按轮询间隔（默认 6 小时）同步新增收藏，新收藏优先于补存队列；
 - 限速：每日归档上限默认 60 个、模型间隔默认 120 秒，均可在面板调整；状态保存在 `config/favorites_sync_state.json`，重启后断点续跑；
-- 归档时间窗口：定时轮询照常检查新收藏并入队，但实际归档默认只在凌晨 2-8 点窗口内执行（面板可改起止小时，起止相同表示全天不限，支持跨午夜如 23-5；后台会在窗口开始时刻唤醒开跑，归档中跨出窗口则当前模型完成后停下）；点「立即同步」绕过窗口立即归档；
+- 归档时间窗口：定时轮询照常检查新收藏并入队，但实际归档默认只在凌晨 2-8 点窗口内执行（面板可改起止小时，起止相同表示全天不限，支持跨午夜如 23-5；后台会在窗口开始时刻唤醒开跑，归档中跨出窗口则当前模型完成后停下）；点「立即同步」绕过窗口立即归档。窗口判定、每日上限的日期切分等全部时间计算使用配置时区 `timezone`（默认 `Asia/Shanghai`，zoneinfo），不依赖容器 `TZ` 环境变量（NAS 容器常为 UTC，否则凌晨窗口会偏移到白天）；时区加载失败时回退本地时间并记录日志，面板窗口信息行会标明；
 - 单个模型失败会自动重试，累计失败 3 次后标记失败不再自动重试，可在面板点「重置失败」恢复；
 - 疑似 Cookie 失效或触发验证时会立即暂停并发送通知，更新 Cookie 后点「立即同步」即可恢复；
 - 取消收藏不会删除本地已归档模型，本地归档只增不删；
 - 每轮同步有新增/成功/失败时发送汇总通知（复用 Telegram / 飞书通知配置），无变化不打扰。
 
-对应配置写入 `config.json` 的 `favorites_sync` 字段：`enabled`、`poll_interval_hours`、`daily_cap`、`min_interval_seconds`、`archive_window_start_hour`（默认 2）、`archive_window_end_hour`（默认 8）、`platform`（目前仅 `cn`）。旧配置没有窗口字段时自动按默认 2-8 生效。
+对应配置写入 `config.json` 的 `favorites_sync` 字段：`enabled`、`poll_interval_hours`、`daily_cap`、`min_interval_seconds`、`archive_window_start_hour`（默认 2）、`archive_window_end_hour`（默认 8）、`timezone`（默认 `Asia/Shanghai`）、`platform`（目前仅 `cn`）。旧配置没有窗口/时区字段时自动按默认 2-8、Asia/Shanghai 生效。
 
 ### 前端加载优化（v5.8.4）
 - 画廊封面/头像、详情页轮播与配图走 `/api/thumb/{model_dir}/{path}?w=` 缩略图（JPEG，落盘缓存于数据目录 `.thumbs/`，按源文件 mtime/大小失效；需 Pillow，缺失或生成失败自动回退原图，灯箱仍看原图）；
 - 图片与带版本号的静态资源返回长缓存 `Cache-Control: immutable`（保留 ETag 条件请求），API JSON 启用 gzip；
 - `/api/gallery` 只下发卡片字段（不再带 summary 全文），支持 `?limit=&offset=` 分页（不带参数仍返回数组，兼容旧前端）；画廊前端增量渲染（20/批无限滚动）不变；
 - 接口端点改为同步 def 由线程池执行，归档下载进行时不再阻塞事件循环。
+
+### 3MF 下载请求模式（v5.8.6）
+旧实现对每个打印配置生成最多约 32 个候选下载 URL 逐个请求、失败后 curl 全量重放，多配置模型一次归档可产生数百次下载接口请求，极易触发 MakerWorld 风控/验证，表现为 Cookie 频繁失效。v5.8.6 改为：候选压到个位数且 `api.bambulab.cn/.com` 优先（Bearer token、无 Cloudflare 页）；成功候选模板进程内缓存，后续配置只试 1 个；配置之间限速 1.5 秒；遇 429 或验证页立即停止本配置的其余候选并记录失败原因（`rate_limited`/`challenge`，日志只汇总各候选 host 与状态码，不记 Cookie/token/响应体）；curl 兜底仅在全部请求网络异常时试第一个候选。
 
 ### 国内 / 国际平台 Cookie
 `cookie.json` 当前按平台分组：

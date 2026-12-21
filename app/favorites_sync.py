@@ -14,13 +14,18 @@
 - 归档时间窗口（默认凌晨 2-8 点）：定时轮询照常拉收藏列表做 diff，
   但实际归档只在窗口内执行，窗口外新发现的收藏只入队；手动 run-now
   绕过窗口立即归档。后台线程会在窗口开始时刻唤醒，保证凌晨准时开跑。
+- 所有时间计算（窗口判定、每日上限日期、next_start_at、last_poll_at 等）
+  使用配置时区 favorites_sync.timezone（默认 Asia/Shanghai，zoneinfo），
+  不依赖容器 TZ 环境变量——NAS 容器常为 UTC，否则凌晨窗口会整体偏移。
+  时区加载失败时回退本地时间并记录日志。
 """
 
 import json
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -33,6 +38,7 @@ DEFAULT_FAVORITES_SYNC_CONFIG = {
     "min_interval_seconds": 120,
     "archive_window_start_hour": 2,
     "archive_window_end_hour": 8,
+    "timezone": "Asia/Shanghai",
     "platform": "cn",
 }
 
@@ -134,6 +140,8 @@ def normalize_favorites_sync_config(raw) -> dict:
         except (TypeError, ValueError):
             hour = default
         cfg[key] = min(max(hour, 0), 23)
+    tz_name = str(cfg.get("timezone") or "").strip()
+    cfg["timezone"] = tz_name or "Asia/Shanghai"
     # 目前仅支持国内站
     cfg["platform"] = "cn"
     return cfg
@@ -162,6 +170,24 @@ def next_archive_window_start(
     if candidate <= now:
         candidate += timedelta(days=1)
     return candidate
+
+
+_TZ_CACHE: Dict[str, object] = {}
+
+
+def resolve_timezone(name: str):
+    """按 IANA 名称加载时区；失败返回 None（调用方回退本地时间）。
+
+    结果缓存（含失败），避免每轮重复抛错。容器缺 tzdata 时
+    ZoneInfo 会抛 ZoneInfoNotFoundError，此时回退本地时间。
+    """
+    key = str(name or "").strip() or "Asia/Shanghai"
+    if key not in _TZ_CACHE:
+        try:
+            _TZ_CACHE[key] = ZoneInfo(key)
+        except Exception:
+            _TZ_CACHE[key] = None
+    return _TZ_CACHE[key]
 
 
 def _parse_cookies(cookie_str: str) -> Dict[str, str]:
@@ -840,7 +866,7 @@ class FavoritesSyncService:
         state_path,
         fetch_fn: Optional[Callable[[str], Tuple[List[str], dict]]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
-        now_fn: Callable[[], datetime] = datetime.now,
+        now_fn: Optional[Callable[[], datetime]] = None,
         initial_delay_seconds: float = 180,
     ):
         self._cookie_getter = cookie_getter
@@ -852,7 +878,10 @@ class FavoritesSyncService:
         self._state_path = Path(state_path)
         self._fetch_fn = fetch_fn or (lambda cookie: fetch_favorite_ids(cookie))
         self._sleep_fn = sleep_fn
-        self._now_fn = now_fn
+        # 默认取带时区的 UTC 当前时刻，再换算到配置时区；不依赖容器 TZ。
+        # 注入的假时钟若返回 naive datetime，视为配置时区的墙钟时间。
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._tz_fallback_logged = set()
         self._initial_delay_seconds = max(float(initial_delay_seconds or 0), 0)
 
         self._state_lock = threading.RLock()
@@ -923,8 +952,32 @@ class FavoritesSyncService:
         except Exception as exc:
             self._log("warning", "收藏同步通知发送失败: %s", exc)
 
-    def _now_iso(self) -> str:
-        return self._now_fn().isoformat(timespec="seconds")
+    def _now(self, cfg: Optional[dict] = None) -> datetime:
+        """配置时区下的当前时刻。
+
+        now_fn 返回 aware 时间时换算到配置时区；返回 naive 时视为
+        配置时区的墙钟时间（测试假时钟）。配置时区加载失败时回退
+        本地时间（aware 转本地，naive 原样）并记录一次日志。
+        """
+        cfg = cfg or self.config()
+        tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
+        tz = resolve_timezone(tz_name)
+        raw = self._now_fn()
+        if tz is None:
+            if tz_name not in self._tz_fallback_logged:
+                self._tz_fallback_logged.add(tz_name)
+                self._log(
+                    "warning",
+                    "收藏同步时区 %s 加载失败（缺 tzdata？），回退本地时间",
+                    tz_name,
+                )
+            return raw.astimezone() if raw.tzinfo is not None else raw
+        if raw.tzinfo is None:
+            return raw.replace(tzinfo=tz)
+        return raw.astimezone(tz)
+
+    def _now_iso(self, cfg: Optional[dict] = None) -> str:
+        return self._now(cfg).isoformat(timespec="seconds")
 
     def _counts_locked(self) -> dict:
         counts = {"archived": 0, "existing": 0, "pending": 0, "failed": 0}
@@ -942,11 +995,13 @@ class FavoritesSyncService:
         cfg = cfg or self.config()
         start = int(cfg["archive_window_start_hour"])
         end = int(cfg["archive_window_end_hour"])
-        now = self._now_fn()
+        now = self._now(cfg)
         nxt = next_archive_window_start(now, start, end)
         return {
             "start_hour": start,
             "end_hour": end,
+            "timezone": str(cfg.get("timezone") or "Asia/Shanghai"),
+            "timezone_fallback": resolve_timezone(cfg.get("timezone")) is None,
             "all_day": start == end,
             "in_window": is_in_archive_window(now, start, end),
             "next_start_at": nxt.isoformat(timespec="seconds") if nxt else "",
@@ -1170,7 +1225,7 @@ class FavoritesSyncService:
 
         def _outside_window() -> bool:
             return not bypass_window and not is_in_archive_window(
-                self._now_fn(), window_start, window_end
+                self._now(cfg), window_start, window_end
             )
 
         for design_id in queue:
@@ -1194,7 +1249,7 @@ class FavoritesSyncService:
 
             with self._state_lock:
                 daily = self._state.setdefault("daily", {"date": "", "count": 0})
-                today = self._now_fn().strftime("%Y-%m-%d")
+                today = self._now(cfg).strftime("%Y-%m-%d")
                 if daily.get("date") != today:
                     daily["date"] = today
                     daily["count"] = 0
@@ -1421,17 +1476,18 @@ class FavoritesSyncService:
             wait_seconds = cfg["poll_interval_hours"] * 3600
             # 窗口外时提前在窗口开始时刻唤醒，保证凌晨准时开跑，
             # 不必等下一个轮询周期（轮询本身仍按 poll_interval 做 diff）
+            now = self._now(cfg)
             nxt = next_archive_window_start(
-                self._now_fn(),
+                now,
                 int(cfg["archive_window_start_hour"]),
                 int(cfg["archive_window_end_hour"]),
             )
             if nxt is not None and not is_in_archive_window(
-                self._now_fn(),
+                now,
                 int(cfg["archive_window_start_hour"]),
                 int(cfg["archive_window_end_hour"]),
             ):
-                until_window = (nxt - self._now_fn()).total_seconds()
+                until_window = (nxt - now).total_seconds()
                 if until_window > 0:
                     wait_seconds = min(wait_seconds, until_window)
             self._wake_event.wait(timeout=wait_seconds)
